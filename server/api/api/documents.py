@@ -4,7 +4,7 @@ import logging
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from prometheus_client import Counter
 from sqlalchemy.orm import Session
 
@@ -18,11 +18,6 @@ FILES_SAVED = Counter(
     "pulse_api_files_saved_total",
     "Files saved by the Pulse API.",
 )
-MESSAGES_PUBLISHED = Counter(
-    "pulse_api_messages_published_total",
-    "Messages published by the Pulse API.",
-)
-
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -38,7 +33,6 @@ router = APIRouter(prefix="/documents", tags=["documents"])
     },
 )
 def upload_document(
-    request: Request,
     file: Annotated[UploadFile, File()],
     service: Annotated[DocumentService, Depends(get_document_service)],
 ) -> DocumentUploadResponse:
@@ -56,9 +50,6 @@ def upload_document(
             content_type=file.content_type or "application/octet-stream",
         )
         FILES_SAVED.inc()
-        future = request.app.state.publisher.publish(result.job_id)
-        future.result(timeout=15)
-        MESSAGES_PUBLISHED.inc()
         return DocumentUploadResponse(
             document_id=result.document_id, job_id=result.job_id
         )

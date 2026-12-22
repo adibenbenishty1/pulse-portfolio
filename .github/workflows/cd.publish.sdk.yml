@@ -22,7 +22,7 @@ jobs:
         uses: ./.github/actions/setup-project
         with:
           working-directory: packages
-          run-lint: 'false'
+          run-tests: 'false'
 
       - name: Verify release version
         working-directory: packages

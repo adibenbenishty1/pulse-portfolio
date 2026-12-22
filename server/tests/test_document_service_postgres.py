@@ -10,7 +10,7 @@ from sqlalchemy import Engine, delete, event, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from api.models import Document, Job, JobStatus
+from api.models import Document, Job, JobPublication, JobStatus
 from api.services.documents import DocumentService
 from api.storage import LocalFileStorage, StoredDocument
 
@@ -39,6 +39,10 @@ def storage(database_engine: Engine, tmp_path: Path) -> Iterator[TrackingStorage
         # These tests intentionally commit, so remove only their generated keys.
         with Session(database_engine) as cleanup, cleanup.begin():
             ids = select(Document.id).where(Document.storage_key.in_(storage.keys))
+            jobs = select(Job.id).where(Job.document_id.in_(ids))
+            cleanup.execute(
+                delete(JobPublication).where(JobPublication.job_id.in_(jobs))
+            )
             cleanup.execute(delete(Job).where(Job.document_id.in_(ids)))
             cleanup.execute(
                 delete(Document).where(Document.storage_key.in_(storage.keys))
@@ -65,6 +69,9 @@ def test_registration_is_visible_from_another_session(
         job = verify.get(Job, result.job_id)
         assert document is not None and job is not None
         assert job.document_id == document.id and document.jobs == [job]
+        assert job.publication is not None
+        assert job.publication.published_at is None
+        assert job.publication.attempt_count == 0
         assert job.status == JobStatus.PENDING and job.attempt_count == 0
         assert document.original_filename == "checkpoint-4-integration.txt"
         assert document.content_type == "text/plain"
@@ -95,41 +102,39 @@ def test_identical_registrations_create_distinct_records(
         assert documents[0].sha256 == documents[1].sha256
 
 
-def test_failed_job_insert_rolls_back_document_and_cleans_file(
-    database_engine: Engine, storage: TrackingStorage
+@pytest.mark.parametrize("invalid_model", [Document, Job, JobPublication])
+def test_failed_insert_rolls_back_registration_and_cleans_file(
+    database_engine: Engine, storage: TrackingStorage, invalid_model
 ) -> None:
-    documents: list[Document] = []
+    ids = {}
 
-    def invalid_job(session: Session, flush_context: object, instances: object) -> None:
+    def invalidate_record(
+        session: Session, flush_context: object, instances: object
+    ) -> None:
         for model in session.new:
-            if isinstance(model, Job):
-                model.attempt_count = -1
-            elif isinstance(model, Document):
-                documents.append(model)
+            ids[type(model)] = model.id
+            if isinstance(model, invalid_model):
+                if isinstance(model, Document):
+                    model.file_size_bytes = -1
+                else:
+                    model.attempt_count = -1
 
     with Session(database_engine) as session:
-        event.listen(session, "before_flush", invalid_job)
-        with pytest.raises(IntegrityError):
+        event.listen(session, "before_flush", invalidate_record)
+        with pytest.raises(IntegrityError, match=f"ck_{invalid_model.__tablename__}_"):
             DocumentService(storage, session).register(
                 b"rollback", original_filename="rollback.txt", content_type="text/plain"
             )
         assert not session.in_transaction()
     with Session(database_engine) as verify:
-        assert verify.get(Document, documents[0].id) is None
-        assert (
-            verify.scalar(
-                select(func.count())
-                .select_from(Job)
-                .where(Job.document_id == documents[0].id)
-            )
-            == 0
-        )
+        for model in (Document, Job, JobPublication):
+            assert verify.get(model, ids[model]) is None
     with pytest.raises(FileNotFoundError):
         storage.read(storage.keys[0])
 
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
-def test_commit_failure_rolls_back_both_records(
+def test_precommit_failure_rolls_back_registration(
     database_engine: Engine,
     storage: TrackingStorage,
     monkeypatch: pytest.MonkeyPatch,
@@ -141,7 +146,7 @@ def test_commit_failure_rolls_back_both_records(
             storage, "delete", MagicMock(side_effect=OSError("cleanup failed"))
         )
     with Session(database_engine) as session:
-        monkeypatch.setattr(session, "commit", MagicMock(side_effect=error))
+        event.listen(session, "after_flush_postexec", MagicMock(side_effect=error))
         with pytest.raises(SQLAlchemyError) as raised:
             DocumentService(storage, session).register(
                 b"rollback", original_filename="rollback.txt", content_type="text/plain"

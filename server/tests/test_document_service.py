@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from api.models import Document, Job, JobStatus
+from api.models import Document, Job, JobPublication
 from api.services.documents import DocumentService
 from api.storage import LocalFileStorage
 
@@ -17,13 +17,6 @@ def session() -> MagicMock:
     session = MagicMock(spec=Session)
     session.in_transaction.return_value = False
 
-    def flush_defaults() -> None:
-        document, job = session.add_all.call_args.args[0]
-        assert document.id is None and job.id is None
-        document.id, job.id = uuid4(), uuid4()
-        job.status, job.attempt_count = JobStatus.PENDING, 0
-
-    session.flush.side_effect = flush_defaults
     return session
 
 
@@ -67,7 +60,7 @@ def test_registration_metadata_and_transaction(
         original_filename="../../original.json",
         content_type="application/json",
     )
-    document, job = session.add_all.call_args.args[0]
+    document, job, publication = session.add_all.call_args.args[0]
 
     assert isinstance(document, Document) and isinstance(job, Job)
     assert job.document is document and document.jobs == [job]
@@ -78,22 +71,30 @@ def test_registration_metadata_and_transaction(
     assert storage.read(document.storage_key) == content
     assert result.document_id == document.id
     assert result.job_id == job.id
-    assert job.status == JobStatus.PENDING and job.attempt_count == 0
-    session.flush.assert_called_once()
-    session.commit.assert_called_once()
+    assert isinstance(publication, JobPublication)
+    assert publication.job is job and job.publication is publication
+    ids = {document.id, job.id, publication.id}
+    assert len(ids) == 3 and all(value.version == 4 for value in ids)
+    session.begin.assert_called_once_with()
+    session.begin.return_value.__exit__.assert_called_once_with(None, None, None)
+    session.flush.assert_not_called()
+    session.commit.assert_not_called()
     session.rollback.assert_not_called()
     session.refresh.assert_not_called()
     session.execute.assert_not_called()
     session.close.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["flush", "commit"])
-def test_database_failure_rolls_back_and_removes_only_new_file(
+@pytest.mark.parametrize("failure", ["add", "commit"])
+def test_database_failure_removes_only_new_file(
     session: MagicMock, storage: LocalFileStorage, failure: str
 ) -> None:
     existing = storage.save(b"pre-existing")
     error = SQLAlchemyError("database failure")
-    getattr(session, failure).side_effect = error
+    if failure == "add":
+        session.add_all.side_effect = error
+    else:
+        session.begin.return_value.__exit__.side_effect = error
 
     with pytest.raises(SQLAlchemyError) as raised:
         DocumentService(storage, session).register(
@@ -101,8 +102,7 @@ def test_database_failure_rolls_back_and_removes_only_new_file(
         )
 
     assert raised.value is error
-    session.rollback.assert_called_once()
-    document, _ = session.add_all.call_args.args[0]
+    document, _, _ = session.add_all.call_args.args[0]
     with pytest.raises(FileNotFoundError):
         storage.read(document.storage_key)
     assert storage.read(existing.storage_key) == b"pre-existing"
@@ -113,12 +113,12 @@ def test_compensation_succeeds_if_document_is_already_absent(
 ) -> None:
     error = SQLAlchemyError("database failure")
 
-    def fail_commit():
-        document, _ = session.add_all.call_args.args[0]
+    def fail_commit(*args):
+        document, _, _ = session.add_all.call_args.args[0]
         storage.delete(document.storage_key)
         raise error
 
-    session.commit.side_effect = fail_commit
+    session.begin.return_value.__exit__.side_effect = fail_commit
     with pytest.raises(SQLAlchemyError) as raised:
         DocumentService(storage, session).register(
             b"new", original_filename="new.txt", content_type="text/plain"
@@ -135,7 +135,7 @@ def test_cleanup_failure_preserves_database_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     error = SQLAlchemyError("original database failure")
-    session.commit.side_effect = error
+    session.begin.return_value.__exit__.side_effect = error
     monkeypatch.setattr(
         storage, "delete", MagicMock(side_effect=OSError("cleanup failed"))
     )
@@ -146,28 +146,11 @@ def test_cleanup_failure_preserves_database_error(
         )
 
     assert raised.value is error
-    session.rollback.assert_called_once()
     assert "cleanup failed" in caplog.text
     assert "Storage cleanup failed" in error.__notes__[0]
-    document, _ = session.add_all.call_args.args[0]
+    document, _, _ = session.add_all.call_args.args[0]
     assert storage.read(document.storage_key) == b"new"
     LocalFileStorage.delete(storage, document.storage_key)
-
-
-def test_rollback_failure_still_attempts_storage_cleanup(
-    session: MagicMock, storage: LocalFileStorage
-) -> None:
-    error = SQLAlchemyError("original database failure")
-    session.commit.side_effect = error
-    session.rollback.side_effect = SQLAlchemyError("rollback failed")
-    with pytest.raises(SQLAlchemyError) as raised:
-        DocumentService(storage, session).register(
-            b"new", original_filename="new.txt", content_type="text/plain"
-        )
-    assert raised.value is error
-    document, _ = session.add_all.call_args.args[0]
-    with pytest.raises(FileNotFoundError):
-        storage.read(document.storage_key)
 
 
 def test_storage_failure_does_not_touch_database(
@@ -206,6 +189,6 @@ def test_later_caller_error_does_not_delete_committed_content(
             b"committed", original_filename="new.txt", content_type="text/plain"
         )
         raise RuntimeError("response failed")
-    document, _ = session.add_all.call_args.args[0]
+    document, _, _ = session.add_all.call_args.args[0]
     assert storage.read(document.storage_key) == b"committed"
     session.rollback.assert_not_called()

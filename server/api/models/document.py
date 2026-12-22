@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, String, Text, func, text
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api.db.base import Base
@@ -24,9 +24,7 @@ class Document(Base):
         CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="sha256_format"),
     )
 
-    id: Mapped[UUID] = mapped_column(
-        primary_key=True, default=uuid4, server_default=text("gen_random_uuid()")
-    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     original_filename: Mapped[str] = mapped_column(Text)
     storage_key: Mapped[str] = mapped_column(Text, unique=True)
     content_type: Mapped[str] = mapped_column(Text)

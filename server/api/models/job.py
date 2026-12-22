@@ -1,4 +1,4 @@
-"""Processing requests and their persisted state; execution is introduced later."""
+"""Jobs and their persisted processing state."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from api.db.base import Base
 
 if TYPE_CHECKING:
     from api.models.document import Document
+    from api.models.job_publication import JobPublication
 
 
 class JobStatus(StrEnum):
@@ -35,14 +36,12 @@ class JobStatus(StrEnum):
 class Job(Base):
     """A new request is a new job; retries will reuse its ID and count attempts."""
 
-    __tablename__ = "processing_jobs"
+    __tablename__ = "jobs"
     __table_args__ = (
         CheckConstraint("attempt_count >= 0", name="attempt_count_nonnegative"),
     )
 
-    id: Mapped[UUID] = mapped_column(
-        primary_key=True, default=uuid4, server_default=text("gen_random_uuid()")
-    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     document_id: Mapped[UUID] = mapped_column(
         ForeignKey("documents.id", ondelete="RESTRICT"), index=True
     )
@@ -65,6 +64,10 @@ class Job(Base):
     )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_message: Mapped[str | None] = mapped_column(Text)
 
     document: Mapped[Document] = relationship(back_populates="jobs")
+    publication: Mapped[JobPublication | None] = relationship(
+        back_populates="job", passive_deletes="all"
+    )

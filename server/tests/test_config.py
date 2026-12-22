@@ -16,6 +16,8 @@ def test_development_defaults() -> None:
     config = Config()
 
     assert config.ENV == "local"
+    assert config.PUBLISHER_BATCH_SIZE == 10
+    assert config.PUBLISHER_POLL_INTERVAL_SECONDS == 5
     assert config.DB_HOST == "localhost"
     assert config.DB_PORT == 5432
     assert config.DB_NAME == config.DB_USER == "pulse"
@@ -84,6 +86,8 @@ def test_dotenv_is_not_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.chdir(tmp_path)
     config = Config()
     assert config.ENV == "local"
+    assert config.PUBLISHER_BATCH_SIZE == 10
+    assert config.PUBLISHER_POLL_INTERVAL_SECONDS == 5
     assert config.DB_NAME == "pulse"
 
 
@@ -97,3 +101,12 @@ def test_storage_root_environment_override(
 ) -> None:
     monkeypatch.setenv("PULSE_STORAGE_ROOT", str(tmp_path / "custom-storage"))
     assert Config().STORAGE_ROOT == tmp_path / "custom-storage"
+
+
+@pytest.mark.parametrize(
+    "field", ["PUBLISHER_BATCH_SIZE", "PUBLISHER_POLL_INTERVAL_SECONDS"]
+)
+@pytest.mark.parametrize("value", [0, -1])
+def test_publisher_settings_must_be_positive(field, value):
+    with pytest.raises(ValidationError):
+        Config(**{field: value})

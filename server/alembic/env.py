@@ -2,10 +2,10 @@
 
 from sqlalchemy import create_engine, pool
 
+import api.models  # noqa: F401
 from alembic import context
 from api.config import config
 from api.db.base import Base
-from api.models import Document, Job  # noqa: F401
 
 target_metadata = Base.metadata
 

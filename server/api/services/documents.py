@@ -2,11 +2,11 @@
 
 import logging
 from dataclasses import dataclass
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.orm import Session
 
-from api.models import Document, Job
+from api.models import Document, Job, JobPublication
 from api.storage import DocumentStorage
 
 logger = logging.getLogger(__name__)
@@ -21,7 +21,7 @@ class DocumentRegistration:
 class DocumentService:
     """Register documents using an idle session that the caller owns and closes.
 
-    Each register call owns its transaction and commits both records together.
+    Each register call owns its transaction and commits all three records together.
     Do not share the session concurrently or pass a session with unrelated work.
     """
 
@@ -46,26 +46,20 @@ class DocumentService:
         # Storage failures must not commit or disturb the database session.
         stored = self._storage.save(content)
         try:
-            document = Document(
-                original_filename=original_filename,
-                storage_key=stored.storage_key,
-                content_type=content_type,
-                file_size_bytes=stored.size_bytes,
-                sha256=stored.sha256,
-            )
-            job = Job(document=document)
-            self._session.add_all([document, job])
-            self._session.flush()
-            # Defaults generate IDs during flush. Capture them before commit
-            # expires the ORM objects, avoiding any post-commit database query.
-            result = DocumentRegistration(document_id=document.id, job_id=job.id)
-            self._session.commit()
+            with self._session.begin():
+                document = Document(
+                    id=uuid4(),
+                    original_filename=original_filename,
+                    storage_key=stored.storage_key,
+                    content_type=content_type,
+                    file_size_bytes=stored.size_bytes,
+                    sha256=stored.sha256,
+                )
+                job = Job(id=uuid4(), document=document)
+                publication = JobPublication(id=uuid4(), job=job)
+                self._session.add_all([document, job, publication])
+                result = DocumentRegistration(document_id=document.id, job_id=job.id)
         except Exception as error:
-            try:
-                self._session.rollback()
-            except Exception:
-                error.add_note("Database rollback also failed; see application logs")
-                logger.exception("Document registration rollback failed")
             try:
                 self._storage.delete(stored.storage_key)
             except Exception:

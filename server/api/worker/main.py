@@ -3,7 +3,7 @@
 import json
 import logging
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID
 
 import pika
@@ -14,7 +14,6 @@ from api.models import Analysis, Job, JobStatus
 from api.services.documents import DocumentService
 from api.services.text_analysis import analyze_text
 from api.storage import create_document_storage
-from api.utils import error_record
 from api.worker.metrics import (
     JOBS_COMPLETED,
     JOBS_FAILED,
@@ -58,8 +57,8 @@ def handle_message(channel, method, properties, body):
         except Exception as e:
             session.rollback()
             job.status = JobStatus.FAILED
+            job.failed_at = datetime.now(UTC)
             job.error_message = repr(e)
-            session.add(error_record(e))
             session.commit()
             JOBS_FAILED.inc()
             logger.exception("Job %s failed", job_id)

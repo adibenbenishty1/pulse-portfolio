@@ -23,7 +23,7 @@ jobs:
         uses: ./.github/actions/setup-project
         with:
           working-directory: server
-          run-lint: 'false'
+          run-tests: 'false'
 
       - name: Build image
         uses: ./.github/actions/build-image

@@ -59,10 +59,22 @@ services:
         - "127.0.0.1:8000:8000"
     environment:
       PULSE_DB_HOST: postgres
-      PULSE_RABBITMQ_HOST: rabbitmq
       PULSE_STORAGE_ROOT: /data/storage
     volumes:
         - document_data:/data/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  publisher:
+    image: pulse:local
+    command: ["python", "-m", "api.messaging.jobpublisher"]
+    restart: on-failure
+    environment:
+      PULSE_DB_HOST: postgres
+      PULSE_RABBITMQ_HOST: rabbitmq
     depends_on:
       postgres:
         condition: service_healthy
