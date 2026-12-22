@@ -20,11 +20,8 @@ class Analysis(Base):
         primary_key=True,
         default=uuid4,
         server_default=text("gen_random_uuid()"),
-        unique=True,
     )
-    job_id: Mapped[UUID] = mapped_column(
-        ForeignKey("processing_jobs.id", ondelete="RESTRICT")
-    )
+    job_id: Mapped[UUID] = mapped_column(ForeignKey("jobs.id", ondelete="RESTRICT"))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

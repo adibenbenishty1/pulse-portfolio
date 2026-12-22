@@ -47,7 +47,7 @@
     },
     {
       "id": 2,
-      "title": "API uploads and publishes",
+      "title": "API uploads and publisher outcomes",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -74,8 +74,13 @@
         },
         {
           "refId": "B",
-          "expr": "sum by (namespace, job) (rate(pulse_api_messages_published_total[$__rate_interval]))",
-          "legendFormat": "Messages published · {{namespace}}/{{job}}"
+          "expr": "sum by (namespace, job) (rate(pulse_publisher_messages_published_total[$__rate_interval]))",
+          "legendFormat": "Confirmed publications · {{namespace}}/{{job}}"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (namespace, job) (rate(pulse_publisher_publish_failures_total[$__rate_interval]))",
+          "legendFormat": "Failed publish attempts · {{namespace}}/{{job}}"
         }
       ]
     },
@@ -119,8 +124,66 @@
       ]
     },
     {
+      "id": 10,
+      "title": "Pending outbox publications",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (namespace, job) (pulse_outbox_pending_publications)",
+          "legendFormat": "{{namespace}}/{{job}}"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Oldest pending publication age",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (namespace, job) (pulse_outbox_oldest_pending_age_seconds)",
+          "legendFormat": "{{namespace}}/{{job}}"
+        }
+      ]
+    },
+    {
       "id": 4,
-      "title": "Recent processing jobs",
+      "title": "Recent jobs",
       "type": "table",
       "datasource": {
         "type": "grafana-postgresql-datasource",
@@ -130,7 +193,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 16
+        "y": 24
       },
       "targets": [
         {
@@ -142,13 +205,13 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT *\nFROM public.processing_jobs\nORDER BY created_at DESC, id DESC\nLIMIT 50;"
+          "rawSql": "SELECT *\nFROM public.jobs\nORDER BY created_at DESC, id DESC\nLIMIT 50;"
         }
       ]
     },
     {
       "id": 5,
-      "title": "Recent processing jobs over time",
+      "title": "Recent jobs over time",
       "type": "timeseries",
       "datasource": {
         "type": "grafana-postgresql-datasource",
@@ -158,7 +221,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 24
+        "y": 32
       },
       "description": "Counts from the latest 50 rows within the selected dashboard time range.",
       "fieldConfig": {
@@ -181,7 +244,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "WITH recent AS (\n  SELECT created_at\n  FROM public.processing_jobs\n  ORDER BY created_at DESC, id DESC\n  LIMIT 50\n)\nSELECT $__timeGroupAlias(created_at, $__interval), count(*) AS jobs\nFROM recent\nWHERE $__timeFilter(created_at)\nGROUP BY 1\nORDER BY 1;"
+          "rawSql": "WITH recent AS (\n  SELECT created_at\n  FROM public.jobs\n  ORDER BY created_at DESC, id DESC\n  LIMIT 50\n)\nSELECT $__timeGroupAlias(created_at, $__interval), count(*) AS jobs\nFROM recent\nWHERE $__timeFilter(created_at)\nGROUP BY 1\nORDER BY 1;"
         }
       ]
     },
@@ -197,7 +260,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 32
+        "y": 40
       },
       "targets": [
         {
@@ -225,7 +288,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 40
+        "y": 48
       },
       "description": "Counts from the latest 50 rows within the selected dashboard time range.",
       "fieldConfig": {
@@ -264,7 +327,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 48
+        "y": 56
       },
       "targets": [
         {
@@ -292,7 +355,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 56
+        "y": 64
       },
       "targets": [
         {
@@ -304,7 +367,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT *\nFROM public.processing_jobs\nWHERE status <> 'COMPLETED'\nORDER BY created_at DESC, id DESC;"
+          "rawSql": "SELECT *\nFROM public.jobs\nWHERE status <> 'COMPLETED'\nORDER BY created_at DESC, id DESC;"
         }
       ]
     }

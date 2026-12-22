@@ -29,7 +29,7 @@ def service(client: TestClient) -> MagicMock:
 
 
 def test_upload_returns_created_ids_and_calls_service(
-    client: TestClient, service: MagicMock, publisher: MagicMock
+    client: TestClient, service: MagicMock
 ) -> None:
     content = b"opaque bytes, not valid invoice JSON\x00"
     response = client.post(
@@ -45,7 +45,6 @@ def test_upload_returns_created_ids_and_calls_service(
     service.register.assert_called_once_with(
         content, original_filename="invoice.json", content_type="application/json"
     )
-    publisher.publish.assert_called_once_with(result.job_id)
 
 
 def test_upload_openapi_contract(client: TestClient) -> None:
@@ -65,7 +64,6 @@ def test_empty_file_is_rejected(client: TestClient, service: MagicMock) -> None:
     assert response.status_code == 400
     assert response.json() == {"detail": "Uploaded file must not be empty"}
     service.register.assert_not_called()
-    client.app.state.publisher.publish.assert_not_called()
 
 
 @pytest.mark.parametrize("filename", ["", "   "])
@@ -86,7 +84,6 @@ def test_filename_is_required(
     assert response.status_code == 400
     assert response.json() == {"detail": "A nonempty filename is required"}
     service.register.assert_not_called()
-    client.app.state.publisher.publish.assert_not_called()
 
 
 @pytest.mark.parametrize("data", [{}, {"file": "not a file upload"}])
@@ -96,7 +93,6 @@ def test_file_field_is_required(
     response = client.post("/documents", data=data)
     assert response.status_code == 422
     service.register.assert_not_called()
-    client.app.state.publisher.publish.assert_not_called()
 
 
 def test_missing_content_type_uses_binary_default(
@@ -141,7 +137,6 @@ def test_configured_size_limit(
     assert response.status_code == expected_status
     if expected_status == 413:
         service.register.assert_not_called()
-        client.app.state.publisher.publish.assert_not_called()
     else:
         service.register.assert_called_once()
 
@@ -173,7 +168,6 @@ def test_oversized_upload_stops_reading_at_limit_plus_one(
     assert all(0 < size <= limit + 1 for size in read_sizes)
     assert uploaded.closed
     service.register.assert_not_called()
-    client.app.state.publisher.publish.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -247,7 +241,6 @@ def test_dependency_wiring_closes_request_session(
     assert not session.in_transaction()
     if expected_status in {400, 413}:
         service.register.assert_not_called()
-        client.app.state.publisher.publish.assert_not_called()
 
 
 def test_storage_initialization_failure_is_safe_and_closes_session(
@@ -271,39 +264,3 @@ def test_storage_initialization_failure_is_safe_and_closes_session(
     assert "/private/storage" not in response.text
     assert any(record.exc_info for record in caplog.records)
     close.assert_called_once_with()
-
-
-@pytest.mark.parametrize("failure", ["publish", "confirmation", "timeout"])
-def test_upload_publish_failure_returns_generic_error(
-    client, service, publisher, failure
-):
-    from concurrent.futures import Future
-
-    error = RuntimeError("private broker details")
-    if failure == "publish":
-        publisher.publish.side_effect = error
-    else:
-        future = Future()
-        future.set_exception(
-            TimeoutError("private broker details") if failure == "timeout" else error
-        )
-        publisher.publish.side_effect = None
-        publisher.publish.return_value = future
-
-    response = client.post("/documents", files={"file": ("upload.txt", b"content")})
-
-    assert response.status_code == 500
-    assert response.json() == {"detail": "Document upload failed"}
-    publisher.publish.assert_called_once_with(service.register.return_value.job_id)
-
-
-def test_upload_waits_for_publish_confirmation(client, service, publisher):
-    future = MagicMock()
-    publisher.publish.side_effect = None
-    publisher.publish.return_value = future
-
-    response = client.post("/documents", files={"file": ("upload.txt", b"content")})
-
-    assert response.status_code == 201
-    publisher.publish.assert_called_once_with(service.register.return_value.job_id)
-    future.result.assert_called_once_with(timeout=15)

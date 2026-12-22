@@ -1,119 +1,119 @@
-"""Threaded publisher contracts without a running RabbitMQ broker."""
-
 import json
-from queue import Queue
-from threading import get_ident
-from unittest.mock import MagicMock
-from uuid import uuid4
+from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock, call
+from uuid import UUID, uuid4
 
 import pika
 import pytest
 
 from api.config import config
-from api.messaging.jobpublisher import JobPublisher
+from api.messaging import jobpublisher
+from api.models import Document, Job, JobPublication, JobStatus
+
+
+def test_confirmed_publish_reuses_connection_between_polls(monkeypatch):
+    monkeypatch.setattr(jobpublisher.metrics, "metrics_server", MagicMock())
+    connect = MagicMock()
+    monkeypatch.setattr(pika, "BlockingConnection", connect)
+    connection = connect.return_value
+    channel = connection.channel.return_value
+    connection.sleep.side_effect = [None, KeyboardInterrupt]
+    factory = MagicMock()
+    monkeypatch.setattr(jobpublisher, "SessionFactory", factory)
+    session = factory.return_value.__enter__.return_value
+    job_id = uuid4()
+    session.execute.return_value.all.side_effect = [[(uuid4(), job_id)], []]
+
+    with pytest.raises(KeyboardInterrupt):
+        jobpublisher.main()
+
+    connect.assert_called_once()
+    connection.channel.assert_called_once()
+    channel.queue_declare.assert_called_once_with(
+        queue=config.RABBITMQ_QUEUE_NAME,
+        durable=True,
+        arguments={"x-queue-type": "quorum"},
+    )
+    assert [item[0] for item in channel.method_calls] == [
+        "queue_declare",
+        "confirm_delivery",
+        "basic_publish",
+    ]
+    message = channel.basic_publish.call_args.kwargs
+    assert message["exchange"] == ""
+    assert message["routing_key"] == config.RABBITMQ_QUEUE_NAME
+    assert message["mandatory"] is True
+    assert json.loads(message["body"]) == {"job_id": str(job_id)}
+    assert message["properties"].delivery_mode == 2
+    assert message["properties"].content_type == "application/json"
+    assert (
+        connection.sleep.call_args_list
+        == [call(config.PUBLISHER_POLL_INTERVAL_SECONDS)] * 2
+    )
+    connection.close.assert_called_once()
 
 
 @pytest.fixture
-def broker(monkeypatch):
-    connection = MagicMock()
-    connect = MagicMock(return_value=connection)
-    monkeypatch.setattr("api.messaging.jobpublisher.pika.BlockingConnection", connect)
-    return connect, connection, connection.channel.return_value
-
-
-def test_configured_queue_and_confirmed_persistent_publish(monkeypatch, broker):
-    connect, connection, channel = broker
-    monkeypatch.setattr(config, "RABBITMQ_HOST", "broker.example")
-    monkeypatch.setattr(config, "RABBITMQ_PORT", "5673")
-    monkeypatch.setattr(config, "RABBITMQ_USERNAME", "worker")
-    monkeypatch.setattr(config, "RABBITMQ_PASSWORD", "test-password")
-    monkeypatch.setattr(config, "RABBITMQ_QUEUE_NAME", "test.processing")
-    thread_ids = []
-    channel.basic_publish.side_effect = lambda **kwargs: thread_ids.append(get_ident())
-    publisher = JobPublisher()
-    job_ids = [uuid4(), uuid4()]
-    try:
-        publisher.start()
-        for job_id in job_ids:
-            publisher.publish(job_id).result(timeout=2)
-    finally:
-        publisher.stop()
-
-    parameters = connect.call_args.args[0]
-    assert parameters.host == "broker.example"
-    assert parameters.port == 5673
-    assert parameters.credentials.username == "worker"
-    assert parameters.credentials.password == "test-password"
-    connect.assert_called_once()
-    channel.queue_declare.assert_called_once_with(
-        queue="test.processing", durable=True, arguments={"x-queue-type": "quorum"}
+def publications(database, monkeypatch):
+    monkeypatch.setattr(config, "PUBLISHER_BATCH_SIZE", 2)
+    document = Document(
+        original_filename="sample.txt",
+        storage_key=str(uuid4()),
+        content_type="text/plain",
+        file_size_bytes=0,
+        sha256="a" * 64,
     )
-    channel.confirm_delivery.assert_called_once_with()
-    assert [call[0] for call in channel.method_calls][:2] == [
-        "queue_declare",
-        "confirm_delivery",
+    now = datetime.now(UTC)
+    rows = [
+        JobPublication(
+            id=UUID(int=i),
+            job=Job(document=document),
+            created_at=now + timedelta(seconds=delay),
+        )
+        for i, delay in [(1, 1), (3, 0), (2, 0)]
     ]
-    for call, job_id in zip(channel.basic_publish.call_args_list, job_ids, strict=True):
-        message = call.kwargs
-        assert message["exchange"] == ""
-        assert message["routing_key"] == "test.processing"
-        assert message["mandatory"] is True
-        assert isinstance(message["body"], bytes)
-        assert json.loads(message["body"]) == {"job_id": str(job_id)}
-        assert message["properties"].content_type == "application/json"
-        assert message["properties"].delivery_mode == 2
-    assert len(set(thread_ids)) == 1
-    assert thread_ids[0] != get_ident()
-    connection.process_data_events.assert_called()
-    connection.close.assert_called_once_with()
-    assert not publisher._thread.is_alive()
+    database.add_all(rows)
+    database.commit()
+    later, second, first = rows
+    return first, second, later
 
 
-@pytest.mark.parametrize("failure", ["connection", "declaration", "confirmation"])
-def test_startup_failure_propagates_and_thread_stops(broker, failure):
-    connect, connection, channel = broker
-    error = pika.exceptions.AMQPConnectionError("unavailable")
-    target = {
-        "connection": connect,
-        "declaration": channel.queue_declare,
-        "confirmation": channel.confirm_delivery,
-    }[failure]
-    target.side_effect = error
-    publisher = JobPublisher()
-    try:
-        with pytest.raises(pika.exceptions.AMQPConnectionError) as caught:
-            publisher.start()
-        assert caught.value is error
-    finally:
-        publisher.stop()
-    assert not publisher._thread.is_alive()
-    if failure == "connection":
-        connection.close.assert_not_called()
-    else:
-        connection.close.assert_called_once_with()
+@pytest.mark.integration
+def test_interruption_preserves_prior_confirmation(database, publications):
+    first, second, _ = publications
+    channel = MagicMock()
+    channel.basic_publish.side_effect = [None, KeyboardInterrupt]
+    with pytest.raises(KeyboardInterrupt):
+        jobpublisher.publish_batch(database, channel)
+    database.rollback()
+    database.expire_all()
+    assert first.published_at is not None
+    assert second.attempt_count == 0
 
 
-def test_publish_failure_reaches_future_and_closes_connection(broker):
-    _, connection, channel = broker
-    error = pika.exceptions.StreamLostError("Connection lost")
-    channel.basic_publish.side_effect = error
-    publisher = JobPublisher()
-    try:
-        publisher.start()
-        with pytest.raises(pika.exceptions.StreamLostError) as caught:
-            publisher.publish(uuid4()).result(timeout=2)
-        assert caught.value is error
-    finally:
-        publisher.stop()
-    connection.close.assert_called_once_with()
-    assert not publisher._thread.is_alive()
+@pytest.mark.integration
+def test_ordered_batch_retries_only_unconfirmed_jobs(database, publications):
+    first, second, later = publications
+    channel = MagicMock()
+    error = pika.exceptions.NackError([])
+    channel.basic_publish.side_effect = [error, None, None, None]
 
+    jobpublisher.publish_batch(database, channel)
+    assert first.attempt_count == 1
+    assert first.published_at is None
+    assert first.error_message == repr(error)
+    assert first.job.status == JobStatus.PENDING
+    assert first.job.failed_at is first.job.error_message is None
+    assert second.published_at is not None
+    assert later.attempt_count == 0
+    database.commit()
 
-def test_full_local_queue_returns_failed_future():
-    publisher = JobPublisher()
-    publisher._tasks = Queue(maxsize=1)
-    first = publisher.publish(uuid4())
-    second = publisher.publish(uuid4())
-    assert not first.done()
-    with pytest.raises(RuntimeError, match="Publisher queue is full"):
-        second.result(timeout=0)
+    jobpublisher.publish_batch(database, channel)
+    assert first.attempt_count == 2
+    assert first.error_message is None
+    assert first.published_at is not None
+    assert second.attempt_count == later.attempt_count == 1
+    assert [
+        json.loads(item.kwargs["body"])["job_id"]
+        for item in channel.basic_publish.call_args_list
+    ] == [str(row.job_id) for row in (first, second, first, later)]

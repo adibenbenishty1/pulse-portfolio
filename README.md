@@ -1,48 +1,46 @@
-# Pulse 
-**Asynchronous Document Processing** · **Message Queues** · **Background Workers** · **Publisher Confirms** · **Observability**
+# Pulse
 
+**Asynchronous document processing with a transactional outbox**
 
-Upload a document, get a job ID, and let a separate worker analyze the text. Pulse combines a FastAPI service, a RabbitMQ broker, and a Python worker with PostgreSQL as the shared record of documents, jobs, and results.
+Upload a document and get a job ID even when RabbitMQ is unavailable. The API saves the document and records the work in PostgreSQL. A separate publisher delivers pending jobs to RabbitMQ when the broker is available.
 
+This repository presents the code for review. GitHub Actions is disabled. The [workflow definitions](.github/workflows/) show how the server and SDK are tested, built and published.
 
 ```mermaid
 flowchart TD
-    Client["Python SDK / CLI"] --> API
-    subgraph Service["FastAPI process"]
-        API["Documents, jobs, and health routers"] --> FIFO["Bounded thread-safe FIFO"]
-        FIFO --> Publisher["JobPublisher thread"]
-        Publisher -. "Per-publish Future" .-> API
-    end
-    Publisher -->|"AMQP publisher confirms"| Broker["RabbitMQ quorum queue"]
-    Broker -->|"Job ID · manual acknowledgements"| Worker["Worker process"]
-    API --> DB[("PostgreSQL")]
-    Worker --> DB
-    API --> Storage[("Filesystem or S3")]
-    Worker --> Storage
-    API --> Prometheus
-    Worker -->|"Dedicated HTTP metrics port"| Prometheus
-    subgraph Monitoring["Monitoring"]
-        Prometheus --> Grafana
-    end
-    style Monitoring fill:#808080,stroke:#666666,color:#111111
+    Client["Python SDK / CLI"] --> API["FastAPI"]
+    API -->|Save document| Storage[("Filesystem or S3")]
+    API -->|Register document, job and publication| DB[("PostgreSQL")]
+    DB -->|Pending publications| Publisher["Outbox publisher"]
+    Publisher -->|Publish job ID| Broker["RabbitMQ quorum queue"]
+    Broker -.->|Confirm| Publisher
+    Publisher -->|Record outcome| DB
+    Broker -->|Deliver job| Worker
+    Worker -->|Read document| Storage
+    Worker -->|Save analysis and job status| DB
+    Worker -.->|Acknowledge| Broker
+    API & Publisher & Worker & Broker --> Prometheus
+    Prometheus --> Grafana
 ```
 
-## Inside Pulse
+## Follow an upload
 
-1. ***Documents/Jobs service.*** [FastAPI service](server/api/api/documents.py) Classic Http methods that enable uploading a document and getting a job information/status. The service lifespan starts and stops another thread which manages communication with the broker.
-3. ***Publish.*** a dedicated [JobPublisher](server/api/messaging/jobpublisher.py) class that maintains broker communication channel open, loads new jobs into a thread safe queue which in turn hands messages to the broker.
-4. ***Worker.*** [A separate process/application](server/api/worker/main.py)  that marks the job as processing, reads the document, computes text statistics, and commits the analysis and completed status to PostgreSQL before acknowledging the message. On a processing exception, it records the failure and negatively acknowledges the delivery without requeuing it.
-5. ***Relational Schema.*** [Classic relational schema](server/api/models) of Documents, ProcessingJob and Analysis - stored in a postgres instance.
+1. The [registration service](server/api/services/documents.py) saves the bytes, then creates the document, job and outbox entry in one database transaction. If registration fails, it attempts to remove the stored file.
+2. The [publisher](server/api/messaging/jobpublisher.py) polls pending entries oldest first. It records a publication timestamp after RabbitMQ confirms delivery to the broker. A crash between confirmation and the database commit can cause duplicate delivery.
+3. The [worker](server/api/worker/main.py) reads the document, computes text statistics and commits the result before acknowledging the message. On a processing error it records the failure and rejects the delivery without requeuing it.
+4. Clients can retrieve [document metadata](server/api/api/documents.py) and [job status](server/api/api/jobs.py) through the API.
 
+## Where is work waiting?
 
+The [Grafana dashboard](helm/pulse/dashboards/pulse-processing.json) separates work waiting for broker confirmation from messages already in RabbitMQ. The [API](server/api/monitoring/metrics.py) measures the pending count and oldest age from PostgreSQL, so both remain visible when the publisher stops. The [publisher](server/api/messaging/metrics.py) counts confirmations and failed attempts. If the broker connection fails before an attempt, the backlog can grow while the failure counter stays flat.
 
-## Build, release, and deploy
+## Build and deployment
 
-| Component | What it does |
+| Component | Purpose |
 | --- | --- |
-| [Server Dockerfile](server/dockerfile) | Builds one runtime image for the API, worker, and migration commands. |
-| [SDK Dockerfile](packages/dockerfile) | Builds a Python wheel and source distribution in a separate image. |
-| [GitHub Actions](.github/workflows/) | Lints pull requests, lints and builds on pushes to `main`, publishes the server image to GHCR on `server-v*` releases, and attaches validated SDK distributions to `sdk-v*` releases. |
-| [Helm chart](helm/pulse/) | Deploys the API and worker, provisions PostgreSQL and RabbitMQ, runs Alembic through a migration Job, and supports filesystem or S3 document storage. |
+| [Server image](server/dockerfile) | Runs the API, publisher, worker and migrations with separate commands. |
+| [SDK image](packages/dockerfile) | Builds the Python wheel and source distribution. |
+| [Docker Compose](server/compose.yaml) | Runs the processing pipeline locally with PostgreSQL and RabbitMQ. |
+| [Helm chart](helm/pulse/) | Defines the Kubernetes workloads, migration job and optional [Prometheus PodMonitors](helm/pulse/templates/podmonitors.yaml). |
 
-The chart includes optional [Prometheus PodMonitors](helm/pulse/templates/podmonitors.yaml) and a [Grafana processing dashboard](helm/pulse/dashboards/pulse-processing.json) for existing monitoring installations. The API exposes metrics through FastAPI. The worker starts a small [HTTP metrics server](server/api/worker/metrics.py) on its own thread and dedicated port so Prometheus can scrape it while the worker consumes jobs.
+This snapshot includes a fresh [initial schema](server/alembic/versions/0001_initial_schema.py). It does not provide an upgrade path from the older portfolio schema. S3 storage requires an explicitly configured bucket.

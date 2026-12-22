@@ -10,6 +10,8 @@ data:
   PULSE_S3_BUCKET: {{ required "Set storage.s3.bucket when storage.backend is s3" .Values.storage.s3.bucket | quote }}
   PULSE_S3_REGION: {{ required "Set storage.s3.region when storage.backend is s3" .Values.storage.s3.region | quote }}
   {{- end }}
+  PULSE_PUBLISHER_POLL_INTERVAL_SECONDS: {{ .Values.publisher.pollIntervalSeconds | quote }}
+  PULSE_PUBLISHER_BATCH_SIZE: {{ .Values.publisher.batchSize | quote }}
   PULSE_DB_HOST: {{ printf "%s-postgres" (include "pulse.fullname" .) | quote }}
   PULSE_DB_PORT: {{ .Values.database.port | quote }}
   PULSE_DB_NAME: {{ .Values.database.name | quote }}

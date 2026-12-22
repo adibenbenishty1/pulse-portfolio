@@ -1,106 +1,103 @@
+"""Single-replica transactional outbox publisher."""
+
 import json
 import logging
-from concurrent.futures import Future
-from queue import Empty, Full, Queue
-from threading import Event, Thread
-from uuid import UUID
+from datetime import UTC, datetime
 
 import pika
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
 
 from api.config import config
+from api.db.session import SessionFactory
+from api.messaging import metrics
+from api.models import JobPublication
 
 logger = logging.getLogger(__name__)
 
 
-class JobPublisher:
-    def __init__(self):
-        self._tasks = Queue(maxsize=100)
-        self._stop = Event()
-        self._ready = Future()
-        self._thread = Thread(target=self.run, name="rabbitmq_publisher")
+def publish_batch(
+    session: Session, channel: pika.adapters.blocking_connection.BlockingChannel
+) -> None:
+    # Keep the database connection free while waiting for broker confirms.
+    with session.begin():
+        pending = session.execute(
+            select(JobPublication.id, JobPublication.job_id)
+            .where(JobPublication.published_at.is_(None))
+            .order_by(JobPublication.created_at, JobPublication.id)
+            .limit(config.PUBLISHER_BATCH_SIZE)
+        ).all()
 
-    def start(self):
-        self._thread.start()
-        self._ready.result(timeout=15)
-
-    def stop(self):
-        self._stop.set()
-        self._thread.join(timeout=15)
-
-    def publish(self, job_id: UUID):
-
-        result = Future()
-
+    for publication_id, job_id in pending:
         try:
-            self._tasks.put_nowait((job_id, result))
-        except Full:
-            result.set_exception(RuntimeError("Publisher queue is full"))
+            channel.basic_publish(
+                exchange="",
+                routing_key=config.RABBITMQ_QUEUE_NAME,
+                body=json.dumps({"job_id": str(job_id)}).encode(),
+                mandatory=True,
+                properties=pika.BasicProperties(
+                    content_type="application/json", delivery_mode=2
+                ),
+            )
+        except Exception as error:
+            metrics.PUBLISH_FAILURES.inc()
+            logger.exception("Publication failed for job %s", job_id)
+            published_at = None
+            error_message = repr(error)
+        else:
+            metrics.MESSAGES_PUBLISHED.inc()
+            published_at = datetime.now(UTC)
+            error_message = None
 
-        return result
-
-    def run(self):
-        connection = None
-        try:
-            connection = pika.BlockingConnection(
-                pika.ConnectionParameters(
-                    host=config.RABBITMQ_HOST,
-                    port=int(config.RABBITMQ_PORT),
-                    credentials=pika.PlainCredentials(
-                        config.RABBITMQ_USERNAME, config.RABBITMQ_PASSWORD
-                    ),
+        with session.begin():
+            session.execute(
+                update(JobPublication)
+                .where(JobPublication.id == publication_id)
+                .values(
+                    attempt_count=JobPublication.attempt_count + 1,
+                    published_at=published_at,
+                    error_message=error_message,
                 )
             )
-            channel = connection.channel()
-            channel.queue_declare(
-                queue=config.RABBITMQ_QUEUE_NAME,
-                durable=True,
-                arguments={"x-queue-type": "quorum"},
-            )
+        if not channel.is_open:
+            raise RuntimeError("Publisher channel closed")
 
-            # Publish waits for broker confirmation.
-            channel.confirm_delivery()
-            self._ready.set_result(None)
 
-            while not self._stop.is_set():
-                # Service network events, including heartbeats.
-                connection.process_data_events(time_limit=0)
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    with metrics.metrics_server(
+        config.PUBLISHER_METRICS_HOST, config.PUBLISHER_METRICS_PORT
+    ):
+        run_publisher()
 
-                try:
-                    job_id, result = self._tasks.get(timeout=0.1)
-                except Empty:
-                    continue
 
-                try:
-                    message = {
-                        "job_id": str(job_id),
-                    }
+def run_publisher() -> None:
+    connection = pika.BlockingConnection(
+        pika.ConnectionParameters(
+            host=config.RABBITMQ_HOST,
+            port=int(config.RABBITMQ_PORT),
+            virtual_host=config.RABBITMQ_VIRTUAL_HOST,
+            credentials=pika.PlainCredentials(
+                config.RABBITMQ_USERNAME, config.RABBITMQ_PASSWORD
+            ),
+        )
+    )
+    try:
+        channel = connection.channel()
+        channel.queue_declare(
+            queue=config.RABBITMQ_QUEUE_NAME,
+            durable=True,
+            arguments={"x-queue-type": "quorum"},
+        )
+        channel.confirm_delivery()
+        while True:
+            with SessionFactory() as session:
+                publish_batch(session, channel)
+            connection.sleep(config.PUBLISHER_POLL_INTERVAL_SECONDS)
+    finally:
+        if connection.is_open:
+            connection.close()
 
-                    body = json.dumps(message).encode("utf-8")
 
-                    channel.basic_publish(
-                        exchange="",
-                        routing_key=config.RABBITMQ_QUEUE_NAME,
-                        body=body,
-                        mandatory=True,
-                        properties=pika.BasicProperties(
-                            content_type="application/json",
-                            delivery_mode=2,
-                        ),
-                    )
-
-                    result.set_result(None)
-
-                except Exception as error:
-                    result.set_exception(error)
-                    raise
-
-                finally:
-                    self._tasks.task_done()
-        except Exception as error:
-            if not self._ready.done():
-                self._ready.set_exception(error)
-            logger.exception("RabbitMQ message publish error")
-        finally:
-            # 5. Close this call's connection, including on failure.
-            if connection is not None and connection.is_open:
-                connection.close()
+if __name__ == "__main__":
+    main()

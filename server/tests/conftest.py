@@ -1,7 +1,5 @@
 from collections.abc import Iterator
-from concurrent.futures import Future
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 from alembic.config import Config as AlembicConfig
@@ -12,7 +10,6 @@ from sqlalchemy.orm import Session
 from alembic import command
 from api.config import Config
 from api.main import create_app
-from api.messaging.jobpublisher import JobPublisher
 
 
 @pytest.fixture(scope="session")
@@ -28,22 +25,7 @@ def config() -> Config:
 
 
 @pytest.fixture
-def publisher(monkeypatch) -> MagicMock:
-    """Replace only the broker publisher; retain the real application lifespan."""
-    publisher = MagicMock(spec=JobPublisher)
-
-    def publish(job_id):
-        result = Future()
-        result.set_result(None)
-        return result
-
-    publisher.publish.side_effect = publish
-    monkeypatch.setattr("api.main.JobPublisher", lambda: publisher)
-    return publisher
-
-
-@pytest.fixture
-def client(publisher) -> Iterator[TestClient]:
+def client() -> Iterator[TestClient]:
     """Yield a fresh test client and close it after each test."""
     with TestClient(create_app()) as test_client:
         yield test_client

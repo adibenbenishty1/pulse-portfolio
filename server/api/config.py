@@ -34,6 +34,11 @@ class Config(BaseSettings):
     RABBITMQ_VIRTUAL_HOST: str = "/"
     RABBITMQ_QUEUE_NAME: str = "pulse.processing"
 
+    PUBLISHER_POLL_INTERVAL_SECONDS: PositiveInt = 5
+    PUBLISHER_BATCH_SIZE: PositiveInt = 10
+    PUBLISHER_METRICS_HOST: str = "0.0.0.0"
+    PUBLISHER_METRICS_PORT: Annotated[int, Field(ge=1, le=65535)] = 9101
+
     # worker metrics
     WORKER_METRICS_HOST: str = "127.0.0.1"
     WORKER_METRICS_PORT: Annotated[int, Field(ge=1, le=65535)] = 9100

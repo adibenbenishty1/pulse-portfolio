@@ -32,6 +32,21 @@ spec:
 apiVersion: monitoring.coreos.com/v1
 kind: PodMonitor
 metadata:
+  name: {{ include "pulse.fullname" . }}-publisher
+  labels:
+    release: {{ .Values.monitoring.release | quote }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "pulse.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: publisher
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
   name: {{ include "pulse.fullname" . }}-rabbitmq
   labels:
     release: {{ .Values.monitoring.release | quote }}

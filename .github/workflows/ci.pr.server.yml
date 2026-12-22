@@ -15,6 +15,25 @@ jobs:
   pr:
     runs-on: ubuntu-latest
 
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: pulse_test
+          POSTGRES_USER: pulse
+          POSTGRES_PASSWORD: pulse-local-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pulse -d pulse_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      PULSE_ENV: test
+      PULSE_DB_NAME: pulse_test
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v6

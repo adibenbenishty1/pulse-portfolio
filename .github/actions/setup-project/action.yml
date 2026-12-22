@@ -1,12 +1,12 @@
 name: Set up project
-description: Check out, install Poetry dependencies, and optionally lint the project
+description: Check out, install Poetry dependencies, and optionally run tests
 
 inputs:
   working-directory:
     description: Project directory
     required: true
-  run-lint:
-    description: Lint the project with Ruff
+  run-tests:
+    description: Run the project test suite
     default: 'true'
 
 runs:
@@ -48,8 +48,8 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       run: poetry install --no-interaction
 
-    - name: Lint project
-      if: inputs.run-lint == 'true'
+    - name: Run tests
+      if: inputs.run-tests == 'true'
       shell: bash
       working-directory: ${{ inputs.working-directory }}
-      run: poetry run ruff check .
+      run: poetry run pytest

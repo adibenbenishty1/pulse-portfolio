@@ -1,6 +1,6 @@
 """PostgreSQL tests using the test database, with per-test rollback."""
 
-from datetime import UTC
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
@@ -8,7 +8,7 @@ from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from api.models import Document, Job, JobStatus
+from api.models import Document, Job, JobPublication, JobStatus
 
 pytestmark = pytest.mark.integration
 
@@ -25,8 +25,14 @@ def new_document() -> Document:
 
 def test_migration_tables_and_foreign_key(database_engine: Engine) -> None:
     schema = inspect(database_engine)
-    assert {"documents", "processing_jobs"} <= set(schema.get_table_names())
-    foreign_key = schema.get_foreign_keys("processing_jobs")[0]
+    assert {
+        "documents",
+        "jobs",
+        "job_publications",
+        "analyses",
+        "alembic_version",
+    } == set(schema.get_table_names())
+    foreign_key = schema.get_foreign_keys("jobs")[0]
     assert foreign_key["constrained_columns"] == ["document_id"]
     assert foreign_key["referred_table"] == "documents"
     assert foreign_key["referred_columns"] == ["id"]
@@ -80,7 +86,7 @@ def test_database_rejects_invalid_records(database: Session, violation: str) -> 
         elif violation == "invalid_status":
             # Bypass ORM enum validation to exercise the database CHECK constraint.
             database.execute(
-                text("UPDATE processing_jobs SET status = 'UNKNOWN' WHERE id = :id"),
+                text("UPDATE jobs SET status = 'UNKNOWN' WHERE id = :id"),
                 {"id": job.id},
             )
         elif violation == "orphan_job":
@@ -95,3 +101,60 @@ def test_database_rejects_invalid_records(database: Session, violation: str) -> 
                 {"id": document.id},
             )
         database.flush()
+
+
+def test_publication_defaults_and_relationships(database: Session) -> None:
+    job = Job(document=new_document())
+    publication = JobPublication(job=job)
+    database.add(publication)
+    database.flush()
+    database.expire_all()
+
+    assert publication.id is not None
+    assert publication.job is job
+    assert job.publication is publication
+    assert publication.job_id == job.id
+    assert publication.created_at.utcoffset() == UTC.utcoffset(None)
+    assert publication.attempt_count == 0
+    assert publication.published_at is None
+    assert publication.error_message is None
+    assert job.failed_at is None
+
+    failed_at = datetime.now(UTC)
+    job.failed_at = failed_at
+    database.flush()
+    database.refresh(job)
+    assert job.failed_at == failed_at
+
+
+@pytest.mark.parametrize("violation", ["duplicate", "orphan", "delete_job"])
+def test_publication_constraints(database: Session, violation: str) -> None:
+    job = Job(document=new_document())
+    database.add(JobPublication(job=job))
+    database.flush()
+    if violation == "duplicate":
+        database.add(JobPublication(job_id=job.id))
+    elif violation == "orphan":
+        database.add(JobPublication(job_id=uuid4()))
+    else:
+        database.delete(job)
+
+    with pytest.raises(IntegrityError):
+        database.flush()
+
+
+def test_invalid_publication_rolls_back_registration(database: Session) -> None:
+    document = new_document()
+    document.id = uuid4()
+    job = Job(id=uuid4(), document=document)
+    publication = JobPublication(id=uuid4(), job=job, attempt_count=-1)
+
+    with pytest.raises(
+        IntegrityError, match="ck_job_publications_attempt_count_nonnegative"
+    ):
+        with database.begin():
+            database.add_all([document, job, publication])
+
+    assert database.get(Document, document.id) is None
+    assert database.get(Job, job.id) is None
+    assert database.get(JobPublication, publication.id) is None

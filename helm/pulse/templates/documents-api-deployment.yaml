@@ -43,11 +43,6 @@ spec:
                 secretKeyRef:
                   name: {{ include "pulse.fullname" . }}-credentials
                   key: PULSE_DB_PASSWORD
-            - name: PULSE_RABBITMQ_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "pulse.fullname" . }}-credentials
-                  key: PULSE_RABBITMQ_PASSWORD
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

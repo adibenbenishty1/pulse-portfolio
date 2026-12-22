@@ -4,6 +4,7 @@ import hashlib
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -40,15 +41,18 @@ def upload_client(
     return client
 
 
-def test_upload_and_read_document_metadata_and_pending_job(
-    upload_client: TestClient, database: Session
+def test_upload_and_read_without_rabbitmq(
+    upload_client: TestClient, database: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    connect = MagicMock(side_effect=ConnectionError("RabbitMQ unavailable"))
+    monkeypatch.setattr("pika.BlockingConnection", connect)
     content = b"opaque upload bytes\x00\xff; invoice JSON is not parsed"
     filename = f"../../{uuid4()}.json"
     response = upload_client.post(
         "/documents", files={"file": (filename, content, "application/json")}
     )
     assert response.status_code == 201
+    connect.assert_not_called()
     result = response.json()
     document = database.get(Document, UUID(result["document_id"]))
     job = database.get(Job, UUID(result["job_id"]))
@@ -58,7 +62,10 @@ def test_upload_and_read_document_metadata_and_pending_job(
     assert document.file_size_bytes == len(content)
     assert document.sha256 == hashlib.sha256(content).hexdigest()
     assert job.document_id == document.id
-    upload_client.app.state.publisher.publish.assert_called_once_with(job.id)
+    assert job.publication is not None
+    assert job.publication.published_at is None
+    assert job.publication.attempt_count == 0
+    assert job.publication.error_message is None
     assert job.status == JobStatus.PENDING
     assert job.attempt_count == 0
     assert document.jobs == [job]
@@ -174,7 +181,7 @@ def test_persistence_failure_rolls_back_rows_and_removes_only_new_file(
         context: object,
         executemany: bool,
     ) -> None:
-        if statement.lstrip().upper().startswith("INSERT INTO PROCESSING_JOBS"):
+        if statement.lstrip().upper().startswith("INSERT INTO JOBS"):
             raise SQLAlchemyError("postgresql://user:secret@private-host/pulse")
 
     event.listen(connection, "before_cursor_execute", fail_job_insert)
@@ -185,7 +192,6 @@ def test_persistence_failure_rolls_back_rows_and_removes_only_new_file(
     finally:
         event.remove(connection, "before_cursor_execute", fail_job_insert)
 
-    upload_client.app.state.publisher.publish.assert_not_called()
     assert response.status_code == 500
     assert response.json() == {"detail": "Document upload failed"}
     assert (
