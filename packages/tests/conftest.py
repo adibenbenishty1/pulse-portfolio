@@ -6,6 +6,7 @@ import pytest
 @pytest.fixture
 def upload_payload() -> dict[str, str]:
     return {
+        "request_id": "ed063183-6bb3-4abe-8d74-18c24ae1987c",
         "document_id": "43852ac3-9554-4f67-b594-566cbaaa9d91",
         "job_id": "1bc3e37c-009b-4b0d-85f1-331188958afe",
     }

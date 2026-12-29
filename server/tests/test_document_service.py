@@ -16,6 +16,7 @@ from api.storage import LocalFileStorage
 def session() -> MagicMock:
     session = MagicMock(spec=Session)
     session.in_transaction.return_value = False
+    session.execute.return_value.one_or_none.return_value = None
 
     return session
 
@@ -51,12 +52,13 @@ def test_read_missing_file(session: MagicMock, storage: LocalFileStorage) -> Non
         DocumentService(storage, session).read(document.id)
 
 
-def test_registration_metadata_and_transaction(
+def test_admission_metadata_and_transaction(
     session: MagicMock, storage: LocalFileStorage
 ) -> None:
     content = bytes(range(256))
-    result = DocumentService(storage, session).register(
+    result = DocumentService(storage, session).admit(
         content,
+        request_id=uuid4(),
         original_filename="../../original.json",
         content_type="application/json",
     )
@@ -75,17 +77,20 @@ def test_registration_metadata_and_transaction(
     assert publication.job is job and job.publication is publication
     ids = {document.id, job.id, publication.id}
     assert len(ids) == 3 and all(value.version == 4 for value in ids)
-    session.begin.assert_called_once_with()
-    session.begin.return_value.__exit__.assert_called_once_with(None, None, None)
-    session.flush.assert_not_called()
+    assert session.begin.call_count == 2
+    assert session.begin.return_value.__exit__.call_count == 2
+    session.flush.assert_called_once_with()
     session.commit.assert_not_called()
     session.rollback.assert_not_called()
     session.refresh.assert_not_called()
-    session.execute.assert_not_called()
+    session.execute.assert_called_once()
+    registration = session.add.call_args.args[0]
+    assert registration.request_id == result.request_id
+    assert registration.job is job
     session.close.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["add", "commit"])
+@pytest.mark.parametrize("failure", ["add", "flush"])
 def test_database_failure_removes_only_new_file(
     session: MagicMock, storage: LocalFileStorage, failure: str
 ) -> None:
@@ -94,11 +99,14 @@ def test_database_failure_removes_only_new_file(
     if failure == "add":
         session.add_all.side_effect = error
     else:
-        session.begin.return_value.__exit__.side_effect = error
+        session.flush.side_effect = error
 
     with pytest.raises(SQLAlchemyError) as raised:
-        DocumentService(storage, session).register(
-            b"new", original_filename="new.txt", content_type="text/plain"
+        DocumentService(storage, session).admit(
+            b"new",
+            request_id=uuid4(),
+            original_filename="new.txt",
+            content_type="text/plain",
         )
 
     assert raised.value is error
@@ -113,15 +121,18 @@ def test_compensation_succeeds_if_document_is_already_absent(
 ) -> None:
     error = SQLAlchemyError("database failure")
 
-    def fail_commit(*args):
+    def fail_flush(*args):
         document, _, _ = session.add_all.call_args.args[0]
         storage.delete(document.storage_key)
         raise error
 
-    session.begin.return_value.__exit__.side_effect = fail_commit
+    session.flush.side_effect = fail_flush
     with pytest.raises(SQLAlchemyError) as raised:
-        DocumentService(storage, session).register(
-            b"new", original_filename="new.txt", content_type="text/plain"
+        DocumentService(storage, session).admit(
+            b"new",
+            request_id=uuid4(),
+            original_filename="new.txt",
+            content_type="text/plain",
         )
 
     assert raised.value is error
@@ -135,14 +146,17 @@ def test_cleanup_failure_preserves_database_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     error = SQLAlchemyError("original database failure")
-    session.begin.return_value.__exit__.side_effect = error
+    session.flush.side_effect = error
     monkeypatch.setattr(
         storage, "delete", MagicMock(side_effect=OSError("cleanup failed"))
     )
 
     with pytest.raises(SQLAlchemyError) as raised:
-        DocumentService(storage, session).register(
-            b"new", original_filename="new.txt", content_type="text/plain"
+        DocumentService(storage, session).admit(
+            b"new",
+            request_id=uuid4(),
+            original_filename="new.txt",
+            content_type="text/plain",
         )
 
     assert raised.value is error
@@ -153,14 +167,19 @@ def test_cleanup_failure_preserves_database_error(
     LocalFileStorage.delete(storage, document.storage_key)
 
 
-def test_storage_failure_does_not_touch_database(
+def test_storage_failure_only_performs_lookup(
     session: MagicMock, storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(storage, "save", MagicMock(side_effect=OSError("save failed")))
     with pytest.raises(OSError, match="save failed"):
-        DocumentService(storage, session).register(
-            b"new", original_filename="new.txt", content_type="text/plain"
+        DocumentService(storage, session).admit(
+            b"new",
+            request_id=uuid4(),
+            original_filename="new.txt",
+            content_type="text/plain",
         )
+    session.begin.assert_called_once_with()
+    session.add.assert_not_called()
     session.add_all.assert_not_called()
     session.commit.assert_not_called()
     session.rollback.assert_not_called()
@@ -173,8 +192,11 @@ def test_active_session_is_rejected_before_storage(
     save = MagicMock()
     monkeypatch.setattr(storage, "save", save)
     with pytest.raises(ValueError, match="idle session"):
-        DocumentService(storage, session).register(
-            b"new", original_filename="new.txt", content_type="text/plain"
+        DocumentService(storage, session).admit(
+            b"new",
+            request_id=uuid4(),
+            original_filename="new.txt",
+            content_type="text/plain",
         )
     save.assert_not_called()
     session.commit.assert_not_called()
@@ -185,10 +207,44 @@ def test_later_caller_error_does_not_delete_committed_content(
     session: MagicMock, storage: LocalFileStorage
 ) -> None:
     with pytest.raises(RuntimeError, match="response failed"):
-        DocumentService(storage, session).register(
-            b"committed", original_filename="new.txt", content_type="text/plain"
+        DocumentService(storage, session).admit(
+            b"committed",
+            request_id=uuid4(),
+            original_filename="new.txt",
+            content_type="text/plain",
         )
         raise RuntimeError("response failed")
     document, _, _ = session.add_all.call_args.args[0]
     assert storage.read(document.storage_key) == b"committed"
     session.rollback.assert_not_called()
+
+
+def test_commit_failure_preserves_file(
+    session: MagicMock, storage: LocalFileStorage
+) -> None:
+    error = SQLAlchemyError("commit outcome unknown")
+    session.begin.return_value.__exit__.side_effect = [False, error]
+    with pytest.raises(SQLAlchemyError) as raised:
+        DocumentService(storage, session).admit(
+            b"new",
+            request_id=uuid4(),
+            original_filename="new.txt",
+            content_type="text/plain",
+        )
+    assert raised.value is error
+    document, _, _ = session.add_all.call_args.args[0]
+    assert storage.read(document.storage_key) == b"new"
+    session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize("content,filename", [(b"", "file"), (b"x", "  ")])
+def test_invalid_upload_has_no_side_effects(
+    session: MagicMock, content: bytes, filename: str
+) -> None:
+    storage = MagicMock()
+    with pytest.raises(ValueError):
+        DocumentService(storage, session).admit(
+            content, request_id=uuid4(), original_filename=filename, content_type=""
+        )
+    session.begin.assert_not_called()
+    storage.save.assert_not_called()

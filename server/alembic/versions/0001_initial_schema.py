@@ -1,4 +1,4 @@
-"""Create documents, jobs, job publications, and analyses.
+"""Create documents, jobs, job publications, registrations, and analyses.
 
 Revision ID: 0001_initial
 Revises:
@@ -86,6 +86,30 @@ def upgrade() -> None:
     )
     op.create_index(op.f("ix_jobs_document_id"), "jobs", ["document_id"])
     op.create_table(
+        "registrations",
+        sa.Column("request_id", sa.Uuid(), nullable=False),
+        sa.Column("job_id", sa.Uuid(), nullable=False),
+        sa.Column("request_fingerprint", sa.String(length=64), nullable=False),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=False,
+        ),
+        sa.CheckConstraint(
+            "request_fingerprint ~ '^[0-9a-f]{64}$'",
+            name=op.f("ck_registrations_fingerprint_format"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["job_id"],
+            ["jobs.id"],
+            ondelete="RESTRICT",
+            name=op.f("fk_registrations_job_id_jobs"),
+        ),
+        sa.PrimaryKeyConstraint("request_id", name=op.f("pk_registrations")),
+        sa.UniqueConstraint("job_id", name=op.f("uq_registrations_job_id")),
+    )
+    op.create_table(
         "job_publications",
         sa.Column("id", sa.Uuid(), nullable=False),
         sa.Column("job_id", sa.Uuid(), nullable=False),
@@ -143,6 +167,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_table("analyses")
     op.drop_table("job_publications")
+    op.drop_table("registrations")
     op.drop_index(op.f("ix_jobs_document_id"), table_name="jobs")
     op.drop_table("jobs")
     op.drop_table("documents")

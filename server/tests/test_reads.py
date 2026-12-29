@@ -258,6 +258,7 @@ def test_read_openapi_uses_uuid_paths_and_typed_responses(client: TestClient) ->
     for path, model in [
         ("/documents/{document_id}", "DocumentResponse"),
         ("/jobs/{job_id}", "ProcessingJobResponse"),
+        ("/requests/{request_id}", "DocumentUploadResponse"),
     ]:
         operation = schema["paths"][path]["get"]
         parameter = operation["parameters"][0]
@@ -274,3 +275,21 @@ def test_read_openapi_uses_uuid_paths_and_typed_responses(client: TestClient) ->
         "date-time"
     )
     assert models["JobStatus"]["enum"] == [status.value for status in JobStatus]
+
+
+def test_invalid_request_id_skips_lookup(
+    client: TestClient, read_session: MagicMock
+) -> None:
+    assert client.get("/requests/not-a-uuid").status_code == 422
+    read_session.execute.assert_not_called()
+
+
+def test_request_lookup_failure(
+    client: TestClient, read_session: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    read_session.execute.side_effect = SQLAlchemyError("private database details")
+    response = client.get(f"/requests/{uuid4()}")
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Request retrieval failed"}
+    assert "Request retrieval failed" in caplog.text
+    read_session.commit.assert_not_called()

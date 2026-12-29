@@ -3,7 +3,7 @@
 from pathlib import Path
 from types import TracebackType
 from typing import Self
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 
@@ -35,13 +35,29 @@ class PulseClient:
             raise ValueError("Health response must contain a string 'status'")
         return {"status": payload["status"]}
 
-    def upload_document(self, path: Path | str) -> DocumentUploadResponse:
-        """Upload a binary file once and return its document and job IDs."""
+    def upload_document(
+        self, path: Path | str, *, request_id: UUID | None = None
+    ) -> DocumentUploadResponse:
+        """Upload once, generating a fresh UUIDv4 by default.
+
+        For recovery across calls, generate and retain a UUIDv4 before uploading.
+        Reuse it for retries of the same upload or pass it to get_request().
+        """
+        if request_id is None:
+            request_id = uuid4()
         path = Path(path)
         with path.open("rb") as content:
             response = self._client.post(
-                "/documents", files={"file": (path.name, content)}
+                "/documents",
+                headers={"Idempotency-Key": str(request_id)},
+                files={"file": (path.name, content)},
             )
+        response.raise_for_status()
+        return DocumentUploadResponse.model_validate(response.json())
+
+    def get_request(self, request_id: UUID | str) -> DocumentUploadResponse:
+        """Retrieve the identifiers of a committed upload by its request ID."""
+        response = self._client.get(f"/requests/{request_id}")
         response.raise_for_status()
         return DocumentUploadResponse.model_validate(response.json())
 

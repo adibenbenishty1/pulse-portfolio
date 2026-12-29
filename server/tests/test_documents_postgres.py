@@ -1,21 +1,24 @@
-"""HTTP registration and reads with PostgreSQL isolation and temporary files."""
+"""HTTP admission and reads with PostgreSQL isolation and temporary files."""
 
 import hashlib
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import event, func, select
+from prometheus_client import REGISTRY
+from sqlalchemy import Engine, delete, event, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from api.config import config
 from api.db.session import get_session
-from api.models import Document, Job, JobStatus
+from api.models import Document, Job, JobPublication, JobStatus, Registration
 from api.storage import LocalFileStorage
 
 pytestmark = pytest.mark.integration
@@ -29,6 +32,7 @@ def upload_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> TestClient:
     monkeypatch.setattr(config, "STORAGE_ROOT", tmp_path / "uploads")
+    client.headers["Idempotency-Key"] = str(uuid4())
     connection = database.get_bind()
 
     def request_session() -> Iterator[Session]:
@@ -54,6 +58,7 @@ def test_upload_and_read_without_rabbitmq(
     assert response.status_code == 201
     connect.assert_not_called()
     result = response.json()
+    assert result["request_id"] == upload_client.headers["Idempotency-Key"]
     document = database.get(Document, UUID(result["document_id"]))
     job = database.get(Job, UUID(result["job_id"]))
     assert document is not None and job is not None
@@ -154,7 +159,7 @@ def test_get_job_returns_persisted_processing_details(
     assert payload["error_message"] == job.error_message
 
 
-@pytest.mark.parametrize("resource", ["documents", "jobs"])
+@pytest.mark.parametrize("resource", ["documents", "jobs", "requests"])
 def test_missing_persisted_resource_returns_not_found(
     upload_client: TestClient, resource: str
 ) -> None:
@@ -173,6 +178,8 @@ def test_persistence_failure_rolls_back_rows_and_removes_only_new_file(
     connection = database.get_bind()
     jobs_before = database.scalar(select(func.count()).select_from(Job))
 
+    insert_attempted = False
+
     def fail_job_insert(
         connection: object,
         cursor: object,
@@ -181,7 +188,9 @@ def test_persistence_failure_rolls_back_rows_and_removes_only_new_file(
         context: object,
         executemany: bool,
     ) -> None:
+        nonlocal insert_attempted
         if statement.lstrip().upper().startswith("INSERT INTO JOBS"):
+            insert_attempted = True
             raise SQLAlchemyError("postgresql://user:secret@private-host/pulse")
 
     event.listen(connection, "before_cursor_execute", fail_job_insert)
@@ -192,6 +201,7 @@ def test_persistence_failure_rolls_back_rows_and_removes_only_new_file(
     finally:
         event.remove(connection, "before_cursor_execute", fail_job_insert)
 
+    assert insert_attempted
     assert response.status_code == 500
     assert response.json() == {"detail": "Document upload failed"}
     assert (
@@ -207,3 +217,123 @@ def test_persistence_failure_rolls_back_rows_and_removes_only_new_file(
     assert list((config.STORAGE_ROOT / "documents").iterdir()) == [
         config.STORAGE_ROOT / existing.storage_key
     ]
+
+
+def admission_counts() -> dict[str, float]:
+    names = (
+        "files_saved",
+        "idempotency_replays",
+        "idempotency_conflicts",
+        "idempotency_races",
+    )
+    return {
+        name: REGISTRY.get_sample_value(f"pulse_api_{name}_total") for name in names
+    }
+
+
+def test_replay_conflicts_and_request_lookup(
+    upload_client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    key = upload_client.headers["Idempotency-Key"]
+    files = {"file": ("a.txt", b"hello", "text/plain")}
+    expected = admission_counts()
+    first = upload_client.post("/documents", files=files)
+    assert first.status_code == 201
+    assert set(first.json()) == {"request_id", "document_id", "job_id"}
+    assert first.json()["request_id"] == key
+    expected["files_saved"] += 1
+    assert admission_counts() == expected
+
+    replay = upload_client.post("/documents", files=files)
+    assert replay.status_code == 201
+    assert replay.json() == first.json()
+    expected["idempotency_replays"] += 1
+    assert admission_counts() == expected
+
+    for changed in [
+        ("a.txt", b"other", "text/plain"),
+        ("b.txt", b"hello", "text/plain"),
+        ("a.txt", b"hello", "text/html"),
+    ]:
+        conflict = upload_client.post("/documents", files={"file": changed})
+        assert conflict.status_code == 409
+        assert conflict.json() == {
+            "detail": "Request ID already used for a different upload"
+        }
+        expected["idempotency_conflicts"] += 1
+        assert admission_counts() == expected
+    assert "Document upload failed" not in caplog.text
+    assert len(list((config.STORAGE_ROOT / "documents").iterdir())) == 1
+    lookup = upload_client.get(f"/requests/{key}")
+    assert lookup.status_code == 200
+    assert lookup.json() == first.json()
+    assert admission_counts() == expected
+
+    other = upload_client.post(
+        "/documents", headers={"Idempotency-Key": str(uuid4())}, files=files
+    )
+    assert other.status_code == 201
+    assert all(other.json()[field] != value for field, value in first.json().items())
+    expected["files_saved"] += 1
+    assert admission_counts() == expected
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_concurrent_upload_metrics(
+    client: TestClient,
+    database_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    matching: bool,
+) -> None:
+    monkeypatch.setattr(config, "STORAGE_ROOT", tmp_path / "uploads")
+    key = uuid4()
+    ready = Barrier(2, timeout=10)
+
+    def synchronize(session: Session, *args: object) -> None:
+        session.connection()
+        ready.wait()
+
+    def independent_session() -> Iterator[Session]:
+        with Session(database_engine) as session:
+            event.listen(session, "before_flush", synchronize)
+            yield session
+
+    client.app.dependency_overrides[get_session] = independent_session
+
+    def submit(content: bytes):
+        return client.post(
+            "/documents",
+            headers={"Idempotency-Key": str(key)},
+            files={"file": ("a.txt", content, "text/plain")},
+        )
+
+    expected = admission_counts()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(submit, [b"a", b"a" if matching else b"b"]))
+        assert sorted(r.status_code for r in responses) == [
+            201,
+            201 if matching else 409,
+        ]
+        if matching:
+            assert responses[0].json() == responses[1].json()
+        expected["files_saved"] += 1
+        expected["idempotency_races"] += 1
+        expected["idempotency_replays" if matching else "idempotency_conflicts"] += 1
+        assert admission_counts() == expected
+    finally:
+        # Independent transactions really commit. Remove only this request's rows.
+        with Session(database_engine) as cleanup, cleanup.begin():
+            registration = cleanup.get(Registration, key)
+            if registration is not None:
+                job_id = registration.job_id
+                document_id = registration.job.document_id
+                cleanup.execute(
+                    delete(Registration).where(Registration.request_id == key)
+                )
+                cleanup.execute(
+                    delete(JobPublication).where(JobPublication.job_id == job_id)
+                )
+                cleanup.execute(delete(Job).where(Job.id == job_id))
+                cleanup.execute(delete(Document).where(Document.id == document_id))

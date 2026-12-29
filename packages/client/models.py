@@ -15,6 +15,7 @@ class JobStatus(StrEnum):
 
 
 class DocumentUploadResponse(BaseModel):
+    request_id: UUID
     document_id: UUID
     job_id: UUID
 

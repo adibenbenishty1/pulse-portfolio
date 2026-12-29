@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from api.api.documents import router as documents_router
 from api.api.health import router as health_router
 from api.api.jobs import router as jobs_router
+from api.api.requests import router as requests_router
 
 
 def create_app() -> FastAPI:
@@ -15,6 +16,7 @@ def create_app() -> FastAPI:
     app.include_router(health_router)
     app.include_router(documents_router)
     app.include_router(jobs_router)
+    app.include_router(requests_router)
     return app
 
 

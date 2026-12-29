@@ -1,27 +1,38 @@
-"""Document registration with a shared database transaction and file compensation."""
+"""Document admission with a shared database transaction and file compensation."""
 
 import logging
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from api.db.registrations import (
+    RegistrationDetails,
+    add_registration,
+    get_registration,
+    is_registration_collision,
+)
 from api.models import Document, Job, JobPublication
-from api.storage import DocumentStorage
+from api.services.idempotency import request_fingerprint, verify_fingerprint
+from api.storage import DocumentStorage, StoredDocument
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
-class DocumentRegistration:
+class DocumentAdmission:
+    request_id: UUID
     document_id: UUID
     job_id: UUID
+    replayed: bool = False
+    raced: bool = False
 
 
 class DocumentService:
-    """Register documents using an idle session that the caller owns and closes.
+    """Admit documents using an idle session that the caller owns and closes.
 
-    Each register call owns its transaction and commits all three records together.
+    New admissions commit all four records together after storage succeeds.
     Do not share the session concurrently or pass a session with unrelated work.
     """
 
@@ -36,15 +47,70 @@ class DocumentService:
             raise ValueError(f"Document {document_id} does not exist")
         return self._storage.read(document.storage_key)
 
-    def register(
-        self, content: bytes, *, original_filename: str, content_type: str
-    ) -> DocumentRegistration:
+    def admit(
+        self,
+        content: bytes,
+        *,
+        request_id: UUID,
+        original_filename: str,
+        content_type: str,
+    ) -> DocumentAdmission:
         if self._session.in_transaction():
-            raise ValueError("Document registration requires an idle session")
+            raise ValueError("Document admission requires an idle session")
+        if (
+            not isinstance(request_id, UUID)
+            or not content
+            or not original_filename.strip()
+        ):
+            raise ValueError("A request UUID, content and filename are required")
 
-        # A successful save must return a newly created, exclusively owned key.
-        # Storage failures must not commit or disturb the database session.
+        content_type = content_type or "application/octet-stream"
+        fingerprint = request_fingerprint(
+            content, original_filename=original_filename, content_type=content_type
+        )
+        existing = self._lookup(request_id)
+        if existing is not None:
+            return self._replay(existing, fingerprint, raced=False)
+
         stored = self._storage.save(content)
+        try:
+            return self._persist(
+                stored, request_id, original_filename, content_type, fingerprint
+            )
+        except IntegrityError as error:
+            if not is_registration_collision(error):
+                raise
+            winner = self._lookup(request_id)
+            if winner is None:
+                raise
+            return self._replay(winner, fingerprint, raced=True)
+
+    def _lookup(self, request_id: UUID) -> RegistrationDetails | None:
+        with self._session.begin():
+            return get_registration(self._session, request_id)
+
+    @staticmethod
+    def _replay(
+        existing: RegistrationDetails, fingerprint: str, *, raced: bool
+    ) -> DocumentAdmission:
+        verify_fingerprint(fingerprint, existing.request_fingerprint, raced=raced)
+        return DocumentAdmission(
+            request_id=existing.request_id,
+            document_id=existing.document_id,
+            job_id=existing.job_id,
+            replayed=True,
+            raced=raced,
+        )
+
+    def _persist(
+        self,
+        stored: StoredDocument,
+        request_id: UUID,
+        original_filename: str,
+        content_type: str,
+        fingerprint: str,
+    ) -> DocumentAdmission:
+        committing = False
         try:
             with self._session.begin():
                 document = Document(
@@ -58,19 +124,32 @@ class DocumentService:
                 job = Job(id=uuid4(), document=document)
                 publication = JobPublication(id=uuid4(), job=job)
                 self._session.add_all([document, job, publication])
-                result = DocumentRegistration(document_id=document.id, job_id=job.id)
+                add_registration(
+                    self._session,
+                    request_id=request_id,
+                    job=job,
+                    request_fingerprint=fingerprint,
+                )
+                self._session.flush()
+                result = DocumentAdmission(
+                    request_id=request_id, document_id=document.id, job_id=job.id
+                )
+                committing = True
         except Exception as error:
-            try:
-                self._storage.delete(stored.storage_key)
-            except Exception:
-                error.add_note(
-                    f"Storage cleanup failed for {stored.storage_key}; see application logs"
-                )
-                logger.exception(
-                    "Document registration cleanup failed for key %s",
-                    stored.storage_key,
-                )
+            # Immediate constraints fire during flush. Once COMMIT starts, a lost
+            # acknowledgement can leave a durable row referring to this file.
+            if not committing:
+                self._compensate(stored.storage_key, error)
             raise
-
-        # Nothing after a successful commit belongs in the compensation block.
         return result
+
+    def _compensate(self, storage_key: str, error: Exception) -> None:
+        try:
+            self._storage.delete(storage_key)
+        except Exception:
+            error.add_note(
+                f"Storage cleanup failed for {storage_key}; see application logs"
+            )
+            logger.exception(
+                "Document admission cleanup failed for key %s", storage_key
+            )
