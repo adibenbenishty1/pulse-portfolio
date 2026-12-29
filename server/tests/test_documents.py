@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from unittest.mock import MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,14 +16,21 @@ from api.api import utils
 from api.api.utils import get_document_service
 from api.config import config
 from api.db import session as database
-from api.services.documents import DocumentRegistration, DocumentService
+from api.services.documents import DocumentAdmission, DocumentService
 from api.storage import LocalFileStorage
 
 
+@pytest.fixture(autouse=True)
+def request_id(client: TestClient) -> UUID:
+    key = uuid4()
+    client.headers["Idempotency-Key"] = str(key)
+    return key
+
+
 @pytest.fixture
-def service(client: TestClient) -> MagicMock:
+def service(client: TestClient, request_id: UUID) -> MagicMock:
     service = MagicMock(spec=DocumentService)
-    service.register.return_value = DocumentRegistration(uuid4(), uuid4())
+    service.admit.return_value = DocumentAdmission(request_id, uuid4(), uuid4())
     client.app.dependency_overrides[get_document_service] = lambda: service
     return service
 
@@ -37,13 +44,17 @@ def test_upload_returns_created_ids_and_calls_service(
     )
 
     assert response.status_code == 201
-    result = service.register.return_value
+    result = service.admit.return_value
     assert response.json() == {
+        "request_id": str(result.request_id),
         "document_id": str(result.document_id),
         "job_id": str(result.job_id),
     }
-    service.register.assert_called_once_with(
-        content, original_filename="invoice.json", content_type="application/json"
+    service.admit.assert_called_once_with(
+        content,
+        request_id=result.request_id,
+        original_filename="invoice.json",
+        content_type="application/json",
     )
 
 
@@ -51,8 +62,13 @@ def test_upload_openapi_contract(client: TestClient) -> None:
     schema = client.get("/openapi.json").json()
     upload = schema["paths"]["/documents"]["post"]
     assert "multipart/form-data" in upload["requestBody"]["content"]
-    assert "201" in upload["responses"]
+    assert {"201", "409", "422"} <= upload["responses"].keys()
+    (header,) = upload["parameters"]
+    assert header["name"] == "Idempotency-Key"
+    assert header["in"] == "header" and header["required"]
+    assert header["schema"]["format"] == "uuid"
     properties = schema["components"]["schemas"]["DocumentUploadResponse"]["properties"]
+    assert properties["request_id"]["format"] == "uuid"
     assert properties["document_id"]["format"] == "uuid"
     assert properties["job_id"]["format"] == "uuid"
 
@@ -63,7 +79,7 @@ def test_empty_file_is_rejected(client: TestClient, service: MagicMock) -> None:
     )
     assert response.status_code == 400
     assert response.json() == {"detail": "Uploaded file must not be empty"}
-    service.register.assert_not_called()
+    service.admit.assert_not_called()
 
 
 @pytest.mark.parametrize("filename", ["", "   "])
@@ -83,7 +99,7 @@ def test_filename_is_required(
     )
     assert response.status_code == 400
     assert response.json() == {"detail": "A nonempty filename is required"}
-    service.register.assert_not_called()
+    service.admit.assert_not_called()
 
 
 @pytest.mark.parametrize("data", [{}, {"file": "not a file upload"}])
@@ -92,7 +108,7 @@ def test_file_field_is_required(
 ) -> None:
     response = client.post("/documents", data=data)
     assert response.status_code == 422
-    service.register.assert_not_called()
+    service.admit.assert_not_called()
 
 
 def test_missing_content_type_uses_binary_default(
@@ -107,8 +123,9 @@ def test_missing_content_type_uses_binary_default(
         headers={"Content-Type": "multipart/form-data; boundary=upload"},
     )
     assert response.status_code == 201
-    service.register.assert_called_once_with(
+    service.admit.assert_called_once_with(
         b"content",
+        request_id=service.admit.return_value.request_id,
         original_filename="upload.bin",
         content_type="application/octet-stream",
     )
@@ -136,9 +153,9 @@ def test_configured_size_limit(
     response = client.post("/documents", files={"file": ("upload.bin", b"x" * size)})
     assert response.status_code == expected_status
     if expected_status == 413:
-        service.register.assert_not_called()
+        service.admit.assert_not_called()
     else:
-        service.register.assert_called_once()
+        service.admit.assert_called_once()
 
 
 def test_oversized_upload_stops_reading_at_limit_plus_one(
@@ -167,7 +184,7 @@ def test_oversized_upload_stops_reading_at_limit_plus_one(
     assert bytes_read == limit + 1
     assert all(0 < size <= limit + 1 for size in read_sizes)
     assert uploaded.closed
-    service.register.assert_not_called()
+    service.admit.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -185,7 +202,7 @@ def test_unexpected_failure_is_logged_and_returns_generic_error(
     caplog: pytest.LogCaptureFixture,
     error: Exception,
 ) -> None:
-    service.register.side_effect = error
+    service.admit.side_effect = error
     with caplog.at_level(logging.ERROR, logger="api.api.documents"):
         response = client.post(
             "/documents", files={"file": ("upload.txt", b"content", "text/plain")}
@@ -207,6 +224,7 @@ def test_unexpected_failure_is_logged_and_returns_generic_error(
 )
 def test_dependency_wiring_closes_request_session(
     client: TestClient,
+    request_id: UUID,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     content: bytes,
@@ -221,9 +239,9 @@ def test_dependency_wiring_closes_request_session(
     storage = MagicMock(spec=LocalFileStorage)
     storage_factory = MagicMock(return_value=storage)
     service = MagicMock(spec=DocumentService)
-    service.register.return_value = DocumentRegistration(uuid4(), uuid4())
+    service.admit.return_value = DocumentAdmission(request_id, uuid4(), uuid4())
     if fails:
-        service.register.side_effect = SQLAlchemyError("simulated persistence failure")
+        service.admit.side_effect = SQLAlchemyError("simulated persistence failure")
     service_factory = MagicMock(return_value=service)
     monkeypatch.setattr(database, "SessionFactory", session_factory)
     monkeypatch.setattr(utils, "create_document_storage", storage_factory)
@@ -240,7 +258,7 @@ def test_dependency_wiring_closes_request_session(
     close.assert_called_once_with()
     assert not session.in_transaction()
     if expected_status in {400, 413}:
-        service.register.assert_not_called()
+        service.admit.assert_not_called()
 
 
 def test_storage_initialization_failure_is_safe_and_closes_session(
@@ -264,3 +282,17 @@ def test_storage_initialization_failure_is_safe_and_closes_session(
     assert "/private/storage" not in response.text
     assert any(record.exc_info for record in caplog.records)
     close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("key", [None, "", "not-a-uuid"])
+def test_invalid_request_id(
+    client: TestClient, service: MagicMock, key: str | None
+) -> None:
+    if key is None:
+        del client.headers["Idempotency-Key"]
+    else:
+        client.headers["Idempotency-Key"] = key
+    response = client.post("/documents", files={"file": ("a.txt", b"data")})
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["header", "Idempotency-Key"]
+    service.admit.assert_not_called()

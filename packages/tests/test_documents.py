@@ -51,9 +51,14 @@ def test_upload_sends_binary_multipart_with_original_filename(
     with PulseClient(
         base_url="http://pulse.example:9000", transport=httpx.MockTransport(respond)
     ) as client:
-        result = client.upload_document(str(path) if as_string else path)
+        result = client.upload_document(
+            str(path) if as_string else path,
+            request_id=UUID(upload_payload["request_id"]),
+        )
 
     assert isinstance(result, DocumentUploadResponse)
+    assert result.request_id == UUID(upload_payload["request_id"])
+    assert requests[0].headers["Idempotency-Key"] == upload_payload["request_id"]
     assert result.document_id == UUID(upload_payload["document_id"])
     assert result.job_id == UUID(upload_payload["job_id"])
     assert len(requests) == 1
@@ -144,7 +149,7 @@ def test_get_job_preserves_status_timestamps_and_error(
     assert job.error_message == job_payload["error_message"]
 
 
-@pytest.mark.parametrize("method", ["get_document", "get_job"])
+@pytest.mark.parametrize("method", ["get_document", "get_job", "get_request"])
 @pytest.mark.parametrize("status_code", [404, 422])
 def test_read_http_errors_preserve_request_response_and_detail(
     method: str, status_code: int
@@ -167,7 +172,7 @@ def test_read_http_errors_preserve_request_response_and_detail(
     assert error.value.request.url.path.endswith(f"/{resource_id}")
 
 
-@pytest.mark.parametrize("status_code", [400, 413, 422])
+@pytest.mark.parametrize("status_code", [400, 409, 413, 422])
 def test_upload_http_validation_errors_are_preserved(
     tmp_path: Path, status_code: int
 ) -> None:
@@ -187,7 +192,9 @@ def test_upload_http_validation_errors_are_preserved(
     assert error.value.request.method == "POST"
 
 
-@pytest.mark.parametrize("method", ["upload_document", "get_document", "get_job"])
+@pytest.mark.parametrize(
+    "method", ["upload_document", "get_document", "get_job", "get_request"]
+)
 def test_connection_failures_are_propagated(tmp_path: Path, method: str) -> None:
     path = tmp_path / "invoice.pdf"
     path.write_bytes(b"document bytes")
@@ -202,7 +209,9 @@ def test_connection_failures_are_propagated(tmp_path: Path, method: str) -> None
     assert error.value.request is not None
 
 
-@pytest.mark.parametrize("method", ["upload_document", "get_document", "get_job"])
+@pytest.mark.parametrize(
+    "method", ["upload_document", "get_document", "get_job", "get_request"]
+)
 @pytest.mark.parametrize("invalid_json", [False, True])
 def test_invalid_response_content_is_rejected(
     tmp_path: Path, method: str, invalid_json: bool
@@ -332,3 +341,62 @@ def test_invalid_upload_path_fails_before_sending_a_request(
             client.upload_document(path)
 
     assert requests == []
+
+
+def test_independent_uploads_generate_distinct_keys(
+    tmp_path: Path, upload_payload: dict[str, str]
+) -> None:
+    path = tmp_path / "sample.txt"
+    path.write_bytes(b"same")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        key = request.headers["Idempotency-Key"]
+        return httpx.Response(201, json={**upload_payload, "request_id": key})
+
+    with PulseClient(transport=httpx.MockTransport(respond)) as client:
+        first = client.upload_document(path)
+        second = client.upload_document(path)
+    assert first.request_id.version == second.request_id.version == 4
+    assert first.request_id != second.request_id
+
+
+@pytest.mark.parametrize("as_string", [False, True])
+def test_recover_upload_across_clients(
+    tmp_path: Path, upload_payload: dict[str, str], as_string: bool
+) -> None:
+    path = tmp_path / "sample.txt"
+    path.write_bytes(b"same")
+    key = UUID(upload_payload["request_id"])
+    attempts = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.method)
+        if request.method == "GET":
+            assert request.url.path == f"/requests/{key}"
+            return httpx.Response(200, json=upload_payload)
+        assert request.headers["Idempotency-Key"] == str(key)
+        if len(attempts) == 1:
+            raise httpx.ReadError("Lost response", request=request)
+        return httpx.Response(201, json=upload_payload)
+
+    with PulseClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(httpx.ReadError):
+            client.upload_document(path, request_id=key)
+    with PulseClient(transport=httpx.MockTransport(respond)) as client:
+        recovered = client.get_request(str(key) if as_string else key)
+        replay = client.upload_document(path, request_id=key)
+    assert recovered == replay == DocumentUploadResponse(**upload_payload)
+    assert attempts == ["POST", "GET", "POST"]
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_upload_response_requires_valid_request_id(
+    upload_payload: dict[str, str], missing: bool
+) -> None:
+    if missing:
+        del upload_payload["request_id"]
+    else:
+        upload_payload["request_id"] = "invalid"
+    with pytest.raises(ValidationError) as error:
+        DocumentUploadResponse.model_validate(upload_payload)
+    assert error.value.errors()[0]["loc"] == ("request_id",)

@@ -59,6 +59,8 @@ def test_each_scrape_queries_once_and_returns_fresh_metrics(client):
         assert response.status_code == 200
         assert session.execute.call_count == scrape
         assert "pulse_api_files_saved_total" in response.text
+        for outcome in ("replays", "conflicts", "races"):
+            assert f"pulse_api_idempotency_{outcome}_total " in response.text
         assert f"pulse_outbox_pending_publications {count}.0" in response.text
         assert f"pulse_outbox_oldest_pending_age_seconds {age}.0" in response.text
 

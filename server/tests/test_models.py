@@ -2,7 +2,7 @@ from sqlalchemy import UniqueConstraint, inspect
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateTable
 
-from api.models import Document, Job, JobStatus
+from api.models import Document, Job, JobStatus, Registration
 
 
 def test_document_identity_and_uniqueness() -> None:
@@ -55,3 +55,15 @@ def test_job_defaults_and_enum_representation() -> None:
     assert table.c.attempt_count.default.arg == 0
     assert not table.c.status.type.native_enum
     assert table.c.status.type.create_constraint
+
+
+def test_request_identity_and_defaults() -> None:
+    table = Registration.__table__
+    assert table.primary_key.columns.keys() == ["request_id"]
+    assert table.c.request_id.default is None
+    assert table.c.request_id.server_default is None
+    assert table.c.request_id.type.as_uuid
+    assert table.c.created_at.type.timezone
+    assert table.c.created_at.server_default is not None
+    assert all(not column.nullable for column in table.columns)
+    assert not table.indexes

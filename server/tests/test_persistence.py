@@ -8,7 +8,7 @@ from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from api.models import Document, Job, JobPublication, JobStatus
+from api.models import Document, Job, JobPublication, JobStatus, Registration
 
 pytestmark = pytest.mark.integration
 
@@ -29,6 +29,7 @@ def test_migration_tables_and_foreign_key(database_engine: Engine) -> None:
         "documents",
         "jobs",
         "job_publications",
+        "registrations",
         "analyses",
         "alembic_version",
     } == set(schema.get_table_names())
@@ -143,7 +144,7 @@ def test_publication_constraints(database: Session, violation: str) -> None:
         database.flush()
 
 
-def test_invalid_publication_rolls_back_registration(database: Session) -> None:
+def test_invalid_publication_rolls_back_admission(database: Session) -> None:
     document = new_document()
     document.id = uuid4()
     job = Job(id=uuid4(), document=document)
@@ -158,3 +159,39 @@ def test_invalid_publication_rolls_back_registration(database: Session) -> None:
     assert database.get(Document, document.id) is None
     assert database.get(Job, job.id) is None
     assert database.get(JobPublication, publication.id) is None
+
+
+@pytest.mark.parametrize(
+    ("violation", "constraint"),
+    [
+        ("request", "pk_registrations"),
+        ("job", "uq_registrations_job_id"),
+        ("orphan", "fk_registrations_job_id_jobs"),
+        ("digest", "ck_registrations_fingerprint_format"),
+    ],
+)
+def test_request_constraints(
+    database: Session, violation: str, constraint: str
+) -> None:
+    first, second = Job(document=new_document()), Job(document=new_document())
+    request_id = uuid4()
+    database.add_all(
+        [
+            second,
+            Registration(
+                request_id=request_id, job=first, request_fingerprint="a" * 64
+            ),
+        ]
+    )
+    database.flush()
+    job_id = first.id if violation == "job" else second.id
+    database.add(
+        Registration(
+            request_id=request_id if violation == "request" else uuid4(),
+            job_id=uuid4() if violation == "orphan" else job_id,
+            request_fingerprint=("z" if violation == "digest" else "b") * 64,
+        )
+    )
+    with pytest.raises(IntegrityError) as error:
+        database.flush()
+    assert error.value.orig.diag.constraint_name == constraint

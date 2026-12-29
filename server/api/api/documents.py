@@ -4,20 +4,17 @@ import logging
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-from prometheus_client import Counter
+from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
 from api.api.schemas import DocumentResponse, DocumentUploadResponse
 from api.api.utils import get_document_service, read_upload
 from api.db.session import get_session
 from api.models import Document
+from api.monitoring.metrics import record_admission, record_conflict
 from api.services.documents import DocumentService
+from api.services.idempotency import IdempotencyConflict
 
-FILES_SAVED = Counter(
-    "pulse_api_files_saved_total",
-    "Files saved by the Pulse API.",
-)
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -28,15 +25,17 @@ router = APIRouter(prefix="/documents", tags=["documents"])
     response_model=DocumentUploadResponse,
     responses={
         400: {"description": "Empty file or filename"},
+        409: {"description": "Request ID already used for a different upload"},
         413: {"description": "File exceeds the configured upload limit"},
         500: {"description": "Document upload failed"},
     },
 )
 def upload_document(
+    request_id: Annotated[UUID, Header(alias="Idempotency-Key")],
     file: Annotated[UploadFile, File()],
     service: Annotated[DocumentService, Depends(get_document_service)],
 ) -> DocumentUploadResponse:
-    """Validate an upload and delegate registration to DocumentService."""
+    """Validate an upload and delegate admission to DocumentService."""
     if not file.filename or not file.filename.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -44,15 +43,19 @@ def upload_document(
         )
     try:
         content = read_upload(file)
-        result = service.register(
+        result = service.admit(
             content,
+            request_id=request_id,
             original_filename=file.filename,
             content_type=file.content_type or "application/octet-stream",
         )
-        FILES_SAVED.inc()
-        return DocumentUploadResponse(
-            document_id=result.document_id, job_id=result.job_id
-        )
+        record_admission(replayed=result.replayed, raced=result.raced)
+        return DocumentUploadResponse.model_validate(result)
+    except IdempotencyConflict as conflict:
+        record_conflict(raced=conflict.raced)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(conflict)
+        ) from None
     except HTTPException:
         raise
     except Exception:

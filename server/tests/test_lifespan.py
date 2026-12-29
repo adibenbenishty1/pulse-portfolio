@@ -1,4 +1,4 @@
-"""The API can start, register uploads and shut down without RabbitMQ."""
+"""The API can start, accept uploads and shut down without RabbitMQ."""
 
 from unittest.mock import MagicMock
 

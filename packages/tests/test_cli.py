@@ -2,6 +2,7 @@ import json
 from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import patch
+from uuid import UUID
 
 import httpx
 import pytest
@@ -100,6 +101,9 @@ def test_document_commands_send_requests_and_print_json(
 
     def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if method == "POST":
+            payload["request_id"] = request.headers["Idempotency-Key"]
+            assert UUID(payload["request_id"]).version == 4
         return httpx.Response(201 if method == "POST" else 200, json=payload)
 
     def make_client(**kwargs) -> PulseClient:

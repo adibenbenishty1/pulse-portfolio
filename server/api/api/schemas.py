@@ -9,6 +9,9 @@ from api.models import JobStatus
 
 
 class DocumentUploadResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    request_id: UUID
     document_id: UUID
     job_id: UUID
 
