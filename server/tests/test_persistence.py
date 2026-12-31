@@ -8,7 +8,7 @@ from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from api.models import Document, Job, JobPublication, JobStatus, Registration
+from api.models import Analysis, Document, Job, JobPublication, JobStatus, Registration
 
 pytestmark = pytest.mark.integration
 
@@ -195,3 +195,16 @@ def test_request_constraints(
     with pytest.raises(IntegrityError) as error:
         database.flush()
     assert error.value.orig.diag.constraint_name == constraint
+
+
+def test_analysis_is_unique_per_job(database: Session) -> None:
+    first, second = Job(document=new_document()), Job(document=new_document())
+    database.add_all([first, second])
+    database.flush()
+    database.add_all([Analysis(job_id=first.id), Analysis(job_id=second.id)])
+    database.flush()
+
+    with pytest.raises(IntegrityError) as error:
+        database.add(Analysis(job_id=first.id))
+        database.flush()
+    assert error.value.orig.diag.constraint_name == "uq_analyses_job_id"

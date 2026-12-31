@@ -39,7 +39,8 @@ class Config(BaseSettings):
     PUBLISHER_METRICS_HOST: str = "0.0.0.0"
     PUBLISHER_METRICS_PORT: Annotated[int, Field(ge=1, le=65535)] = 9101
 
-    # worker metrics
+    # worker
+    WORKER_PROCESSING_LEASE_SECONDS: PositiveInt = 60
     WORKER_METRICS_HOST: str = "127.0.0.1"
     WORKER_METRICS_PORT: Annotated[int, Field(ge=1, le=65535)] = 9100
 

@@ -32,7 +32,7 @@ services:
         condition: service_healthy
 
   rabbitmq:
-    image: rabbitmq:4-management
+    image: rabbitmq:4.4.0-management
     hostname: rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: pulse
@@ -87,6 +87,7 @@ services:
     image: pulse:local
     command: ["pulse-worker", "serve"]
     environment:
+      PULSE_WORKER_PROCESSING_LEASE_SECONDS: ${PULSE_WORKER_PROCESSING_LEASE_SECONDS:-60}
       PULSE_DB_HOST: postgres
       PULSE_RABBITMQ_HOST: rabbitmq
       PULSE_STORAGE_ROOT: /data/storage

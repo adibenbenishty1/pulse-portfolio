@@ -21,6 +21,16 @@ spec:
         {{- include "pulse.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: rabbitmq
     spec:
+      volumes:
+        - name: broker-config
+          configMap:
+            name: {{ include "pulse.fullname" . }}-rabbitmq
+        - name: broker-access
+          secret:
+            secretName: {{ include "pulse.fullname" . }}-credentials
+            items:
+              - key: rabbitmq-access.json
+                path: access.json
       containers:
         - name: rabbitmq
           image: "{{ .Values.rabbitmq.image.repository }}:{{ .Values.rabbitmq.image.tag }}"
@@ -35,15 +45,6 @@ spec:
               value: "rabbit@$(POD_NAME)"
             - name: RABBITMQ_NODE_PORT
               value: {{ .Values.rabbitmq.port | quote }}
-            - name: RABBITMQ_DEFAULT_USER
-              value: {{ .Values.rabbitmq.username | quote }}
-            - name: RABBITMQ_DEFAULT_PASS
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "pulse.fullname" . }}-credentials
-                  key: PULSE_RABBITMQ_PASSWORD
-            - name: RABBITMQ_DEFAULT_VHOST
-              value: {{ .Values.rabbitmq.virtualHost | quote }}
           ports:
             - name: amqp
               containerPort: {{ .Values.rabbitmq.port }}
@@ -67,6 +68,18 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           volumeMounts:
+            - name: broker-config
+              mountPath: /etc/rabbitmq/conf.d/90-pulse.conf
+              subPath: rabbitmq.conf
+              readOnly: true
+            - name: broker-access
+              mountPath: /etc/rabbitmq/definitions/10-access.json
+              subPath: access.json
+              readOnly: true
+            - name: broker-config
+              mountPath: /etc/rabbitmq/definitions/20-policies.json
+              subPath: policies.json
+              readOnly: true
             - name: data
               mountPath: /var/lib/rabbitmq
   volumeClaimTemplates:
