@@ -27,6 +27,7 @@ def test_development_defaults() -> None:
     assert config.STORAGE_BACKEND == "local"
     assert config.WORKER_METRICS_HOST == "127.0.0.1"
     assert config.WORKER_METRICS_PORT == 9100
+    assert config.WORKER_PROCESSING_LEASE_SECONDS == 60
     assert config.database_url.drivername == "postgresql+psycopg"
 
 
@@ -104,9 +105,14 @@ def test_storage_root_environment_override(
 
 
 @pytest.mark.parametrize(
-    "field", ["PUBLISHER_BATCH_SIZE", "PUBLISHER_POLL_INTERVAL_SECONDS"]
+    "field",
+    [
+        "WORKER_PROCESSING_LEASE_SECONDS",
+        "PUBLISHER_BATCH_SIZE",
+        "PUBLISHER_POLL_INTERVAL_SECONDS",
+    ],
 )
 @pytest.mark.parametrize("value", [0, -1])
-def test_publisher_settings_must_be_positive(field, value):
+def test_processing_settings_must_be_positive(field, value):
     with pytest.raises(ValidationError):
         Config(**{field: value})

@@ -35,6 +35,8 @@ spec:
                 name: {{ .Values.storage.s3.credentialsSecret | quote }}
           {{- end }}
           env:
+            - name: PULSE_WORKER_PROCESSING_LEASE_SECONDS
+              value: {{ .Values.worker.processingLeaseSeconds | quote }}
             - name: PULSE_WORKER_METRICS_HOST
               value: "0.0.0.0"
             - name: PULSE_DB_PASSWORD

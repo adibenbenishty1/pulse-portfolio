@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "pulse.fullname" . }}-rabbitmq
+  labels:
+    {{- include "pulse.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rabbitmq
+data:
+  rabbitmq.conf: |
+    definitions.import_backend = local_filesystem
+    definitions.local.path = /etc/rabbitmq/definitions
+  policies.json: |
+    {{- with .Values.rabbitmq }}
+    {
+      "policies": [{
+        "name": "pulse-returned",
+        "vhost": {{ .virtualHost | toJson }},
+        "pattern": {{ printf "^%s$" (regexQuoteMeta .queueName) | toJson }},
+        "apply-to": "quorum_queues",
+        "priority": 0,
+        "definition": {
+          "delayed-retry-type": "returned",
+          "delayed-retry-min": {{ .retryDelayMs | toJson }},
+          "delayed-retry-max": {{ .retryDelayMs | toJson }}
+        }
+      }]
+    }
+    {{- end }}

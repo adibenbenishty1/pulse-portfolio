@@ -1,6 +1,6 @@
 # Pulse
 
-**Idempotent document uploads with a transactional outbox**
+**Idempotent document uploads, a transactional outbox and worker recovery**
 
 If an upload succeeds but the response is lost, how can a client recover the job ID without creating a second job? Pulse gives each submission a request ID. Clients can recover the original result even when RabbitMQ is unavailable.
 
@@ -18,9 +18,10 @@ flowchart TD
     Broker -.->|Confirm| Publisher
     Publisher -->|Record outcome| DB
     Broker -->|Deliver job| Worker
+    Worker -->|Claim job with a processing lease| DB
     Worker -->|Read document| Storage
     Worker -->|Save analysis and job status| DB
-    Worker -.->|Acknowledge| Broker
+    Worker -.->|Acknowledge, requeue or reject| Broker
     API & Publisher & Worker & Broker --> Prometheus
     Prometheus --> Grafana
 ```
@@ -42,8 +43,14 @@ A lookup can return 404 while the first upload is still in progress. Reuse the s
 1. The [admission service](server/api/services/documents.py) computes a [fingerprint](server/api/services/idempotency.py) and checks the [registration](server/api/db/registrations.py). A matching replay skips storage. On a miss, the read transaction closes before the file is saved. A single write transaction commits the document, job, pending publication and registration.
 2. If two replicas both miss the lookup, the [registration primary key](server/api/models/registration.py) lets only one commit. After rollback, the loser attempts to delete only its own file and checks the winner’s fingerprint. If a commit outcome is uncertain, Pulse retains the file to protect a potentially committed document. Orphaned files can remain.
 3. The [publisher](server/api/messaging/jobpublisher.py) polls pending entries oldest first. It records a publication timestamp after RabbitMQ confirms delivery to the broker. A crash between confirmation and the database commit can cause duplicate delivery.
-4. The [worker](server/api/worker/main.py) reads the document, computes text statistics and commits the result before acknowledging the message. On a processing error it records the failure and rejects the delivery without requeuing it.
+4. The [worker](server/api/worker/consumer.py) claims the job, reads the document and computes text statistics. It commits the analysis and completed status together before acknowledging the message.
 5. Clients can retrieve [document metadata](server/api/api/documents.py) and [job status](server/api/api/jobs.py) through the API.
+
+## What if a worker crashes?
+
+If a worker crashes before committing, RabbitMQ can redeliver the message. Once the 60-second default lease expires, another worker can [claim the job](server/api/services/job_processing.py). A takeover increments the attempt number, so the previous worker can no longer commit a result or mark the job failed. Expiry alone still allows the original worker to finish.
+
+If a worker crashes after committing but before acknowledging, the next worker sees the completed job and acknowledges the duplicate. The worker requeues unfinished jobs it cannot claim and retries uncertain database or storage outcomes. A confirmed missing file or invalid input is recorded as a failure and the delivery is rejected.
 
 ## Where is work waiting?
 
@@ -60,6 +67,11 @@ The [Grafana dashboard](helm/pulse/dashboards/pulse-processing.json) separates w
 | [Docker Compose](server/compose.yaml) | Runs the processing pipeline locally with PostgreSQL and RabbitMQ. |
 | [Helm chart](helm/pulse/) | Defines the Kubernetes workloads, migration job and optional [Prometheus PodMonitors](helm/pulse/templates/podmonitors.yaml). |
 
-**Server 0.6.0 and SDK 0.2.0.** For Helm deployments, build the server image and set `image.repository` and `image.tag` to a location your cluster can pull from.
+**Server 0.7.0 and SDK 0.2.0.** For Helm deployments, build the server image and set `image.repository` and `image.tag` to a location your cluster can pull from.
 
 Use a fresh database for the [initial schema](server/alembic/versions/0001_initial_schema.py). The baseline now includes `registrations`. Alembic skips the change on older databases already stamped `0001_initial`. Back up any existing data before recreating or reconciling the schema. S3 storage requires an explicitly configured bucket.
+
+
+Use PostgreSQL 18 for the claim query. Before applying [migration 0002](server/alembic/versions/0002_unique_analysis_job.py), resolve any duplicate analyses for a job. The unique constraint rejects duplicates and leaves existing rows intact.
+
+The [Helm broker configuration](helm/pulse/templates/rabbitmq-configmap.yaml) delays returned messages by 10 seconds by default. Restart the broker pod after configuration-only changes. Compose alone does not install this policy, so local requeues may be immediate.

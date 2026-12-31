@@ -11,6 +11,7 @@ publisher:
   resources: {}
 
 worker:
+  processingLeaseSeconds: 60
   replicaCount: 1
   resources: {}
 
@@ -51,15 +52,16 @@ postgres:
 rabbitmq:
   image:
     repository: rabbitmq
-    tag: "4-management"
+    tag: "4.4.0-management"
     pullPolicy: IfNotPresent
   port: 5672
-  # User/password/vhost initialize an empty data volume only.
+  # Broker definitions apply this account and virtual host at startup.
   username: pulse
   # Required at installation. Supply privately; do not commit real credentials.
   password: ""
   virtualHost: "/"
   queueName: pulse.processing
+  retryDelayMs: 10000
   resources: {}
   storage:
     size: 10Gi

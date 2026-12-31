@@ -42,10 +42,12 @@ class DocumentService:
 
     def read(self, document_id: UUID) -> bytes:
         """Read the stored bytes for an existing document."""
-        document = self._session.get(Document, document_id)
-        if document is None:
-            raise ValueError(f"Document {document_id} does not exist")
-        return self._storage.read(document.storage_key)
+        with self._session.begin():
+            document = self._session.get(Document, document_id)
+            if document is None:
+                raise ValueError(f"Document {document_id} does not exist")
+            storage_key = document.storage_key
+        return self._storage.read(storage_key)
 
     def admit(
         self,
